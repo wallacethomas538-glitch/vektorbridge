@@ -1,44 +1,61 @@
 ---
 name: vektorbridge
-description: Turn any website into a typed Python API client: capture its traffic to a HAR file, analyze the endpoints and auth, generate a stdlib-only client, and verify it live.
+description: Turn an approved public website into a typed Python API client: capture traffic to a redacted HAR, analyze per-origin endpoints and all auth requirements, generate a read-only stdlib client, verify live, then require approval to activate.
 ---
 
 # VektorBridge
 
-Turn a website into a typed API client VektorCode can call. The site needs no
-public API: a browser does the task once, the traffic is recorded, and the
-client is generated from that recording.
+Turn an approved website into a typed API client VektorCode can call. The
+site needs no public API: a browser performs a bounded task once, the traffic
+is recorded, and the client is generated from that recording.
 
 ## Rules
 
-- Only capture sites the user is allowed to access. Respect their terms and
-  rate limits. Never capture a site the user is logged into without their
-  explicit tap — approval-gated capture.
-- HAR files hold live credentials (cookies, tokens, keys). Never paste HAR
-  contents into chat, issues, or commits. Never commit a `.har` file.
+- Only capture sites the user is allowed to access, and only with the site
+  explicitly allowlisted for FANGS. Respect terms and rate limits. Never
+  bypass a login wall, CAPTCHA, or other access restriction.
+- Capturing a logged-in/authenticated session requires explicit approval.
+- HAR files hold credentials until redacted. Never paste HAR contents into
+  chat, issues, or commits. Never commit a `.har` file.
 - Generated clients read secrets from environment variables only. Never
-  hardcode a captured token, cookie, or key into generated code.
-- A generated client is untrusted until it is verified live: run it against
-  the real site and confirm it returns real data. A 200 status alone proves
-  nothing.
+  hardcode a token, cookie, or key.
+- Generated clients are read-only by default. Mutations need explicit
+  activation plus an approval token; destruction needs a separate token.
+- A generated client is untrusted until verified live and approved. A 200
+  status alone proves nothing.
+
+## Required pipeline
+
+```
+authorize target -> FANGS preflight -> capture -> antivirus -> analyze
+-> generate -> antivirus -> verify live -> approve -> activate
+```
+
+A failed or unavailable security check stops the run.
 
 ## 1. Capture
 
-Get the goal in the user's words ("fetch all open roles with title, location
-and team") and a start URL. Then build the capture command:
+Get the goal and start URL. Build and run the command where a browser exists
+(local Termux by default; Daytona only if proven $0):
 
 ```python
 from vektorbridge import build_capture_command
-argv = build_capture_command(goal, start_url, har_path="runs/site.har")
+argv = build_capture_command(
+    "search for boots and read every next page",
+    "https://shop.example.com",
+    har_path="runs/site.har",
+    allowed_hosts=["shop.example.com"],
+)
 ```
 
-Run it where a browser exists — local Termux or Daytona, never Render free
-tier (Chromium does not fit in 512 MB). The run writes a HAR file. If
-Playwright or a browser is missing, `capture()` fails with a clear
-`CaptureError` — report that, do not retry blindly.
-
-Reuse an earlier capture when one exists: a saved HAR can be re-analyzed
-without browsing again.
+- The goal becomes a bounded plan: `goto`, `fill`, `press`, `paginate`,
+  `scroll`, `wait`. A goal with no actionable keyword records only initial
+  navigation — say so, do not imply a multi-step task ran.
+- Every request, redirect, and subresource is validated; forbidden
+  destinations are aborted.
+- If Playwright or a browser is missing, `capture()` raises a clear
+  `CaptureError`. Report it; do not retry blindly.
+- Reuse an existing redacted HAR when one is available.
 
 ## 2. Analyze
 
@@ -47,11 +64,11 @@ from vektorbridge import analyze
 spec = analyze("runs/site.har")  # or analyze(har_dict)
 ```
 
-`analyze` returns an `ApiSpec`: `name`, `base_url`, and deduplicated
-`endpoints` (method, path template with `{id}` for numeric segments, query
-params, body fields with types, auth kind). Auth is detected as bearer,
-api_key, csrf, cookie, or none — recorded as a kind plus the environment
-variable that will hold it, never the captured value.
+`ApiSpec` contains `origins`, `base_url`, and deduplicated `endpoints`
+(origin, method, conservative path template, query params, body fields with
+types, risk, and `auth_requirements`). Multi-origin traffic is preserved.
+Auth keeps every requirement — bearer/basic, API key header or query, CSRF,
+cookie — and never the captured value.
 
 ## 3. Generate
 
@@ -60,21 +77,59 @@ from vektorbridge import generate_all
 generate_all(spec, "clients/site")
 ```
 
-This writes `api_client.py` (typed functions, stdlib `urllib` only, no
-dependencies), `README.md`, and `example_usage.py`. One function per
-endpoint: `list_<resource>` for collections, `get_<resource>_by_id`,
-`create_<resource>`, `update_<resource>_by_id`, `delete_<resource>_by_id`.
+Writes `api_client.py`, `README.md`, `example_usage.py` transactionally.
+Generated code is compiled, AST-inspected, and Antivirus-scanned; the
+artifact ends in `STATIC_CHECKED`. The previous known-good directory is kept
+under `clients/site.versions/`.
 
-## 4. Verify
+## 4. Verify live
 
-Read the generated client and its README before running anything: it is
-generated code. Then run it with the auth environment variables set and
-check the output holds real data from the site, not just a 200 status. If
-an endpoint is missing, capture again with a more specific goal — do not
-hand-edit the generated client to guess at it.
+Provide a runner that calls a read-only function against the real approved
+target and returns expected/actual evidence:
 
-## 5. Hand it over
+```python
+from vektorbridge import verify_live
+verify_live("clients/site", runner=my_runner)
+```
 
-The client lives in the output directory from step 3. Tell the user which
-endpoints it wraps, which environment variables it needs, and what you
-verified live. Keep the generated README as usage notes.
+Success moves the artifact to `LIVE_VERIFIED`; failure marks it `FAILED` and
+blocks approval. Reports are stored separately under `reports/`.
+
+## 5. Approve and activate
+
+```python
+from vektorbridge import approve_client, activate_client
+approve_client("clients/site", approver="Wallace", note="reviewed")
+activate_client("clients/site")
+```
+
+Only an approved artifact can become active. The registry records the active
+pointer and rebuild history; rollback restores the previous known-good
+client.
+
+## 6. Runtime authorization
+
+Set the env vars from the generated README. Missing credentials fail before
+any request. Mutating calls also require:
+
+```
+VEKTORBRIDGE_ENABLE_WRITES=1
+VEKTORBRIDGE_APPROVAL_TOKEN=<Aegis approval>
+```
+
+Destructive calls additionally require `VEKTORBRIDGE_ENABLE_DESTRUCTIVE=1`
+and `VEKTORBRIDGE_DESTRUCTIVE_TOKEN`. Approval of capture is not approval of
+future calls.
+
+## 7. Scraping (Phase 2, design only)
+
+Use stdlib HTML extraction first; BeautifulSoup only when demonstrated
+necessary and explicitly enabled; Playwright only for rendered content behind
+a separate approval. Every scraped field must carry provenance. Do not treat
+browser automation as permission to ignore a site's rules.
+
+## 8. Hand over
+
+Tell the user which endpoints the client wraps, which environment variables
+it needs, what was verified live, and that activation required approval. Keep
+the generated README as usage notes.
