@@ -9,3 +9,6 @@ dist/
 runs/
 *.har
 !tests/fixtures/*.har
+*.versions/
+quarantine/
+*.evidence.json

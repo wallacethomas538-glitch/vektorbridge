@@ -2,20 +2,49 @@
 
 Capture a site's traffic to a HAR file, analyze it into an ApiSpec, and
 generate a typed, stdlib-only Python client. Secrets are read from
-environment variables at call time; nothing secret is ever written into
-generated code.
+environment variables at call time; captured HARs are redacted and stored
+privately. Generated clients are read-only until an approved activation.
 """
 
-from .capture import CaptureError, build_capture_command, capture
-from .codegen import (generate_all, generate_client_code, generate_example,
-                      generate_readme)
-from .har import analyze, dedupe_endpoints, detect_auth, extract_requests, load_har
-from .models import ApiSpec, AuthInfo, Endpoint
+from .artifacts import ArtifactState
+from .capture import (CaptureError, CaptureStep, build_capture_command,
+                      capture, execute_goal, finalize_capture,
+                      make_route_handler, plan_goal)
+from .codegen import (CodegenError, GenerationError, function_name,
+                      generate_all, generate_client_code, generate_example,
+                      generate_readme, static_check_client_code)
+from .har import (analyze, dedupe_endpoints, detect_auth,
+                  detect_auth_requirements, extract_requests, load_har,
+                  template_path)
+from .models import (ApiSpec, AuthInfo, Endpoint, FieldProvenance,
+                     RISK_DESTRUCTIVE, RISK_READ, RISK_WRITE,
+                     risk_for_method)
+from .pipeline import (ApprovalError, PipelineError, VerificationError,
+                       activate_client, approve_client, generate, preflight,
+                       rollback_client, run_capture, verify_live)
+from .registry import LeaseError, Registry, RegistryError
+from .security import (ScanResult, SecurityError, TargetPolicy,
+                       validate_public_url, redact_har, scan_file)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-__all__ = ["__version__", "ApiSpec", "AuthInfo", "Endpoint", "CaptureError",
-           "analyze", "build_capture_command", "capture", "dedupe_endpoints",
-           "detect_auth", "extract_requests", "generate_all",
-           "generate_client_code", "generate_example", "generate_readme",
-           "load_har"]
+__all__ = [
+    "__version__",
+    "ApiSpec", "AuthInfo", "Endpoint", "FieldProvenance",
+    "RISK_READ", "RISK_WRITE", "RISK_DESTRUCTIVE", "risk_for_method",
+    "ArtifactState",
+    "CaptureError", "CaptureStep", "build_capture_command", "capture",
+    "execute_goal", "finalize_capture", "make_route_handler", "plan_goal",
+    "CodegenError", "GenerationError", "function_name", "generate_all",
+    "generate_client_code", "generate_example", "generate_readme",
+    "static_check_client_code",
+    "analyze", "dedupe_endpoints", "detect_auth",
+    "detect_auth_requirements", "extract_requests", "load_har",
+    "template_path",
+    "PipelineError", "VerificationError", "ApprovalError", "activate_client",
+    "approve_client", "generate", "preflight", "rollback_client",
+    "run_capture", "verify_live",
+    "LeaseError", "Registry", "RegistryError",
+    "ScanResult", "SecurityError", "TargetPolicy", "validate_public_url",
+    "redact_har", "scan_file",
+]
