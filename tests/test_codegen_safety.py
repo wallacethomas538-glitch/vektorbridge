@@ -72,6 +72,9 @@ class FakeOpener:
             raise self.errors.pop(0)
         return FakeResponse(self.responses.pop(0))
 
+    # The generated client's transport seam takes (request, timeout).
+    __call__ = open
+
 
 def _headers(request):
     return {key.lower(): value for key, value in request.header_items()}
@@ -180,7 +183,7 @@ def test_mutations_blocked_by_default(tmp_path, monkeypatch):
     client = _load_client(tmp_path, spec)
     monkeypatch.setenv("API_EXAMPLE_COM_BEARER_TOKEN", "tok")
     opener = FakeOpener()
-    client._OPENER = opener
+    client._TRANSPORT = opener
     with pytest.raises(client.PermissionDenied):
         client.create_job(title="x")
     assert opener.calls == []
@@ -196,7 +199,7 @@ def test_mutation_allowed_after_explicit_activation(tmp_path, monkeypatch):
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
                        approval_record("approval"))
     opener = FakeOpener([json.dumps({"id": 1}).encode()])
-    client._OPENER = opener
+    client._TRANSPORT = opener
     result = client.create_job(title="Engineer", salary=90000)
     assert result == {"id": 1}
     assert len(opener.calls) == 1
@@ -216,7 +219,7 @@ def test_destructive_requires_separate_authorization(tmp_path, monkeypatch):
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
                        approval_record("approval"))
     opener = FakeOpener()
-    client._OPENER = opener
+    client._TRANSPORT = opener
     with pytest.raises(client.PermissionDenied):
         client.delete_item_by_id(id="7")
     assert opener.calls == []
@@ -233,7 +236,7 @@ def test_missing_credentials_fail_before_network(tmp_path, monkeypatch):
     client = _load_client(tmp_path, spec)
     monkeypatch.delenv("API_EXAMPLE_COM_BEARER_TOKEN", raising=False)
     opener = FakeOpener()
-    client._OPENER = opener
+    client._TRANSPORT = opener
     with pytest.raises(client.MissingCredentialError):
         client.list_jobs()
     assert opener.calls == []
@@ -245,7 +248,7 @@ def test_query_api_key_sent_in_query_not_header(tmp_path, monkeypatch):
     client._validate_destination = lambda url: url
     monkeypatch.setenv("API_EXAMPLE_COM_API_KEY", "ENVKEY")
     opener = FakeOpener([json.dumps([{"id": 1}]).encode()])
-    client._OPENER = opener
+    client._TRANSPORT = opener
     client.list_items()
     request = opener.calls[0]
     assert "api_key=ENVKEY" in request.full_url
@@ -264,7 +267,7 @@ def test_combined_cookie_and_csrf_sent(tmp_path, monkeypatch):
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
                        approval_record("approval"))
     opener = FakeOpener([json.dumps({"id": 2}).encode()])
-    client._OPENER = opener
+    client._TRANSPORT = opener
     client.create_item(name="Widget", qty=3)
     headers = _headers(opener.calls[0])
     assert headers["cookie"] == "session=abc"
@@ -279,7 +282,7 @@ def test_auth_failure_is_distinct(tmp_path, monkeypatch):
     error = urllib.error.HTTPError("https://api.example.com", 401, "no",
                                    None, None)
     opener = FakeOpener(errors=[error])
-    client._OPENER = opener
+    client._TRANSPORT = opener
     with pytest.raises(client.AuthenticationError):
         client.list_jobs()
 
@@ -295,7 +298,7 @@ def test_idempotent_retry_then_success(tmp_path, monkeypatch):
     errors = [urllib.error.HTTPError("u", 500, "e", None, None),
               urllib.error.HTTPError("u", 500, "e", None, None)]
     opener = FakeOpener(responses=[json.dumps([]).encode()], errors=errors)
-    client._OPENER = opener
+    client._TRANSPORT = opener
     assert client.list_jobs() == []
     assert len(opener.calls) == 3
 
@@ -312,7 +315,7 @@ def test_non_idempotent_not_retried(tmp_path, monkeypatch):
                        approval_record("approval"))
     error = urllib.error.HTTPError("u", 500, "e", None, None)
     opener = FakeOpener(errors=[error])
-    client._OPENER = opener
+    client._TRANSPORT = opener
     with pytest.raises(client.ApiError):
         client.create_job(title="x")
     assert len(opener.calls) == 1

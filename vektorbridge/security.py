@@ -708,12 +708,19 @@ _SUSPICIOUS_PATTERNS = [
 @dataclass
 class ScanResult:
     scanner: str
-    status: str  # clean | infected | suspicious | unavailable
+    # clean      — a real antivirus engine examined the file and found nothing
+    # limited    — only heuristics ran; nothing was found, but absence of a
+    #              malicious payload was NOT proven (VB-13)
+    # infected   — signature match
+    # suspicious — behavioural pattern match
+    # unavailable— could not inspect at all
+    status: str  # clean | limited | infected | suspicious | unavailable
     findings: list[str] = field(default_factory=list)
     detail: str = ""
 
     @property
     def ok(self):
+        """True only for a real antivirus verdict — never for a heuristic."""
         return self.status == "clean"
 
     @property
@@ -722,22 +729,40 @@ class ScanResult:
 
 
 def _fallback_scan(path):
+    """Heuristic screen used when no antivirus engine is installed.
+
+    A hash blocklist plus behaviour patterns can *find* known-bad content, but
+    it cannot certify that arbitrary code is safe. So the only verdict it may
+    return when it finds nothing is ``limited`` — never ``clean`` (VB-13) —
+    and content it cannot decode is ``unavailable`` rather than assumed safe.
+    """
     try:
         data = Path(path).read_bytes()
     except OSError as exc:
         return ScanResult("fallback", "unavailable", [], str(exc))
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ScanResult(
+            "fallback-hash+behaviour", "unavailable", [],
+            "heuristic scanner cannot inspect non-text content")
+    if "\x00" in text:
+        return ScanResult(
+            "fallback-hash+behaviour", "unavailable", [],
+            "heuristic scanner cannot inspect binary content")
     digest = hashlib.sha256(data).hexdigest()
     findings = []
     if digest == _EICAR_SHA256:
         findings.append("EICAR test signature (sha256)")
-    text = data.decode("utf-8", errors="replace")
     for pattern, label in _SUSPICIOUS_PATTERNS:
         if pattern.search(text):
             findings.append(label)
     if findings:
         status = "infected" if any("EICAR" in f for f in findings) else "suspicious"
         return ScanResult("fallback-hash+behaviour", status, findings)
-    return ScanResult("fallback-hash+behaviour", "clean", [])
+    return ScanResult(
+        "fallback-hash+behaviour", "limited", [],
+        "heuristics found nothing; this is not an antivirus verdict")
 
 
 def scan_file(path):

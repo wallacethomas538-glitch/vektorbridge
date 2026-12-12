@@ -85,12 +85,14 @@ class FakeOpener:
         self.calls.append(request)
         return FakeResponse(self.body)
 
+    __call__ = open
+
 
 def _run_generated(module):
     """Drive one real generated client function with a stub transport."""
     module._validate_destination = lambda url: url
     opener = FakeOpener()
-    module._OPENER = opener
+    module._TRANSPORT = opener
     actual = module.list_jobs()
     return {
         "ok": True,
@@ -405,11 +407,18 @@ def test_a2_https_to_http_downgrade_is_blocked(tmp_path):
 
 
 def test_a2_redirect_handler_rejects_downgrade(tmp_path):
+    """A redirect hop is revalidated before it is followed (A-2, VB-15)."""
     module = _load_module(_generated(tmp_path))
-    handler = module._SafeRedirectHandler()
+    module.socket.getaddrinfo = lambda host, port, **kwargs: [
+        (module.socket.AF_INET, module.socket.SOCK_STREAM, 6, "",
+         ("93.184.216.34", port))]
+    module._send_pinned = lambda address, host, port, parsed, method, data, \
+        headers, timeout: (302, "Found",
+                           {"Location": "http://api.example.com/v1/jobs"}, b"")
+    request = module.urllib.request.Request(
+        "https://api.example.com/v1/jobs")
     with pytest.raises(module.ForbiddenDestination, match="downgrade"):
-        handler.redirect_request(None, None, 302, "Found", {},
-                                 "http://api.example.com/v1/jobs")
+        module._transport(request)
 
 
 # --------------------------------------------------------------------------
@@ -729,12 +738,12 @@ def test_vb08_matching_token_is_accepted(tmp_path, monkeypatch):
     approve_client(out, "Wallace", token=activate)
     module = _load_module(out)
     module._validate_destination = lambda url: url
-    module._OPENER = FakeOpener()
+    module._TRANSPORT = FakeOpener()
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", activate)
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD", approval_env(out))
     module.create_job(title="x")
-    assert len(module._OPENER.calls) == 1
+    assert len(module._TRANSPORT.calls) == 1
 
 
 def test_vb08_wrong_token_is_refused(tmp_path, monkeypatch):
@@ -742,13 +751,13 @@ def test_vb08_wrong_token_is_refused(tmp_path, monkeypatch):
     approve_client(out, "Wallace", token="the-real-token")
     module = _load_module(out)
     module._validate_destination = lambda url: url
-    module._OPENER = FakeOpener()
+    module._TRANSPORT = FakeOpener()
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "a-different-token")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD", approval_env(out))
     with pytest.raises(module.PermissionDenied, match="does not match"):
         module.create_job(title="x")
-    assert module._OPENER.calls == []
+    assert module._TRANSPORT.calls == []
 
 
 def test_vb08_missing_record_is_refused(tmp_path, monkeypatch):
@@ -756,7 +765,7 @@ def test_vb08_missing_record_is_refused(tmp_path, monkeypatch):
     approve_client(out, "Wallace", token="tok-value")
     module = _load_module(out)
     module._validate_destination = lambda url: url
-    module._OPENER = FakeOpener()
+    module._TRANSPORT = FakeOpener()
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "tok-value")
     monkeypatch.delenv("VEKTORBRIDGE_APPROVAL_RECORD", raising=False)
@@ -771,7 +780,7 @@ def test_vb08_expired_approval_is_refused(tmp_path, monkeypatch):
     record["expires_at_epoch"] = int(time.time()) - 10
     module = _load_module(out)
     module._validate_destination = lambda url: url
-    module._OPENER = FakeOpener()
+    module._TRANSPORT = FakeOpener()
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "tok-value")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD", json.dumps(record))
@@ -784,7 +793,7 @@ def test_vb08_scope_mismatch_is_refused(tmp_path, monkeypatch):
     approve_client(out, "Wallace", token="tok-value", scope=["write"])
     module = _load_module(out)
     module._validate_destination = lambda url: url
-    module._OPENER = FakeOpener()
+    module._TRANSPORT = FakeOpener()
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_DESTRUCTIVE", "1")
     monkeypatch.setenv("VEKTORBRIDGE_DESTRUCTIVE_TOKEN", "tok-value")

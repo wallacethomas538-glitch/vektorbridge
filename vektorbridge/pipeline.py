@@ -185,6 +185,23 @@ def _contract_ok(actual, expected):
     return actual == expected
 
 
+def _unique_path(directory, stem, suffix):
+    """A collision-free path inside ``directory`` (VB-20).
+
+    Second- and millisecond-resolution stamps are not unique when two runs
+    land in the same tick; overwriting would silently destroy the earlier
+    evidence, so a counter disambiguates instead.
+    """
+    directory = Path(directory)
+    base = f"{stem}-{int(time.time())}"
+    candidate = directory / f"{base}{suffix}"
+    counter = 2
+    while candidate.exists():
+        candidate = directory / f"{base}-{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
 def verify_live(out_dir, runner, expected=None, report_dir=None):
     """Run the generated client live and record expected/actual evidence.
 
@@ -238,7 +255,9 @@ def verify_live(out_dir, runner, expected=None, report_dir=None):
     }
     reports = Path(report_dir) if report_dir else Path(out_dir) / "reports"
     security.secure_mkdir(reports)
-    report_path = reports / f"verification-{int(time.time())}.json"
+    # A report per verification, never overwritten by a same-second run
+    # (VB-20: timestamp collisions must not destroy evidence).
+    report_path = _unique_path(reports, "verification", ".json")
     security.secure_write_text(report_path, json.dumps(report, indent=2))
     set_state(out_dir, ArtifactState.LIVE_VERIFIED,
               verified_at=report["verified_at"],
@@ -401,11 +420,19 @@ def rollback_client(out_dir, previous_dir, registry=None, site_id=None,
     parent = out.parent
     stamp = int(time.time() * 1000)
     staging = parent / f".{out.name}.rollback-{stamp}"
+    counter = 2
+    while staging.exists():
+        staging = parent / f".{out.name}.rollback-{stamp}-{counter}"
+        counter += 1
     backup = None
     shutil.copytree(previous_dir, staging)
     try:
         if out.exists():
             backup = parent / f".{out.name}.rollback-backup-{stamp}"
+            counter = 2
+            while backup.exists():
+                backup = parent / f".{out.name}.rollback-backup-{stamp}-{counter}"
+                counter += 1
             shutil.copytree(out, backup)
             shutil.rmtree(out)
         try:

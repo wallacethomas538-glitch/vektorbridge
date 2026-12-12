@@ -193,13 +193,16 @@ def execute_goal(page, plan, evidence=None, timeout_ms=None):
 
 
 _URL_KEYS = {"url", "start_url", "final_url", "referer", "referrer"}
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>\\]+", re.IGNORECASE)
 
 
 def _redact_evidence_urls(node):
     """Strip credential query values from every URL before evidence is stored.
 
     The HAR is redacted, but the ``.evidence.json`` sidecar is written
-    separately and must not become a bypass around that check.
+    separately and must not become a bypass around that check (VB-14). Known
+    URL keys and absolute URLs embedded in any other string are both handled,
+    so a selector or message that happens to quote a URL cannot leak either.
     """
     if isinstance(node, dict):
         result = {}
@@ -211,6 +214,9 @@ def _redact_evidence_urls(node):
         return result
     if isinstance(node, list):
         return [_redact_evidence_urls(item) for item in node]
+    if isinstance(node, str):
+        return _URL_IN_TEXT_RE.sub(
+            lambda match: security.redact_url(match.group(0)), node)
     return node
 
 

@@ -20,6 +20,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 from .models import FieldProvenance
+from . import security
 
 __all__ = ["ScrapingError", "RobotsRules", "RateLimiter", "ResponseCache",
            "ExtractionRule", "ScrapingPolicy", "extract", "scrape",
@@ -206,6 +207,16 @@ class _StdlibExtractor(HTMLParser):
                 self.matches.append(node)
                 break
 
+    def finish(self):
+        """Flush nodes that never received an end tag (VB-24).
+
+        ``html.parser`` reports what the server sent, so a truncated page can
+        leave a matched element open forever. Its accumulated text would then
+        never reach ``matches`` and the field would read as missing.
+        """
+        while self._stack:
+            self.matches.append(self._stack.pop())
+
 
 def beautifulsoup_available():
     try:
@@ -227,6 +238,8 @@ def _match(node, rule):
 def _extract_stdlib(html, rules):
     parser = _StdlibExtractor()
     parser.feed(html)
+    parser.close()
+    parser.finish()
     results = {}
     for rule in rules:
         if rule.selector:
@@ -313,11 +326,22 @@ def _origin_of(url):
 
 def scrape(target_url, policy, html, rules, render_fallback=None,
            approved_render=False, allow_beautifulsoup=False):
-    """Policy-check then extract. Rendered content needs a separate approval."""
+    """Policy-check then extract. Rendered content needs a separate approval.
+
+    Both checks matter (VB-21): the origin must be the one the policy
+    authorizes, and the URL is then validated like any other network target —
+    literal private/metadata addresses and hostnames that resolve to them are
+    refused before any fetch or render fallback can happen.
+    """
     if _origin_of(target_url) != _origin_of(policy.target_url):
         raise ScrapingError(
             f"refusing to scrape {target_url!r}: the policy authorizes "
             f"{policy.target_url!r}")
+    try:
+        security.validate_public_url(str(target_url))
+    except security.SecurityError as exc:
+        raise ScrapingError(
+            f"refusing to scrape {target_url!r}: {exc}") from None
     policy.check(urlparse(str(target_url)).path or "/")
     if not html and render_fallback is not None:
         if not approved_render:

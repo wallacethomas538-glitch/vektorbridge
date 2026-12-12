@@ -212,10 +212,17 @@ class RebuildManager:
                 self.client_id, owner, ttl_s=self.lease_ttl_s)
         except LeaseError:
             raise HealthError("another rebuild already holds the lease") from None
-        active = self.registry.get_active(self.site_id)
-        rebuild_id = self.registry.start_rebuild(
-            self.site_id, from_version=active["version"] if active else None,
-            lease_client=self.client_id)
+        try:
+            active = self.registry.get_active(self.site_id)
+            rebuild_id = self.registry.start_rebuild(
+                self.site_id,
+                from_version=active["version"] if active else None,
+                lease_client=self.client_id)
+        except BaseException:
+            # VB-11: a failure between acquire and insert must not strand the
+            # lease, or the site can never be rebuilt again.
+            self._release_lease(owner)
+            raise
         self._last_attempt = self.clock()
 
         def run_attempt():
@@ -238,4 +245,11 @@ class RebuildManager:
             self._last_outcome = "success"
             return result
         finally:
+            self._release_lease(owner)
+
+    def _release_lease(self, owner):
+        """Release our lease without masking the failure that caused it."""
+        try:
             self.registry.release_lease(self.client_id, owner)
+        except Exception:
+            pass

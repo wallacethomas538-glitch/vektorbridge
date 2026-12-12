@@ -13,6 +13,7 @@ on open, so an interrupted process is recoverable.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -91,6 +92,12 @@ class LeaseError(RegistryError):
     """A rebuild lease is already held."""
 
 
+# VB-12: a version may only be pointed at once it has passed verification and
+# approval. A FAILED, GENERATED, STATIC_CHECKED, or unknown record must never
+# become the active pointer just because a caller passed its id.
+_ACTIVATABLE_STATES = {"approved", "active", "live_verified", "candidate"}
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -108,6 +115,37 @@ class Registry:
             self.conn.executescript(_SCHEMA)
         self._migrate()
         self.recover()
+        self._harden()
+
+    def _harden(self):
+        """Keep the database and its WAL sidecars owner-only (VB-19).
+
+        SQLite creates the database with the process umask (0644 under the
+        usual 022), and ``-wal``/``-shm`` appear next to it on first write.
+        Neither is more sensitive than the rest of the artifact store, which
+        is 0600, so they must not be more readable either.
+        """
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(self.path + suffix)
+            if not path.exists():
+                continue
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            self.conn.close()
+        finally:
+            self._harden()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
     def _migrate(self):
         """Add columns introduced after the first schema without data loss."""
@@ -167,8 +205,22 @@ class Registry:
                 f"version {version_id} does not belong to site {site_id}")
 
     def set_active(self, site_id, version_id):
-        """Atomically point the site at a new active version."""
+        """Atomically point the site at a new active version (VB-12).
+
+        The pointer is only moved to a version that is recorded as verified
+        and approved. Passing a FAILED (or otherwise unverified) version id is
+        refused instead of silently making it live.
+        """
         self._assert_version_site(site_id, version_id)
+        row = self.conn.execute(
+            "SELECT state FROM client_versions WHERE id = ?",
+            (version_id,)).fetchone()
+        state = str((row["state"] if row else "") or "").strip().lower()
+        if state not in _ACTIVATABLE_STATES:
+            raise RegistryError(
+                f"refusing to activate version {version_id}: recorded state "
+                f"is {state or 'empty'!r}, expected one of "
+                f"{sorted(_ACTIVATABLE_STATES)}")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO active_pointer (site_id, version_id, updated_at) "
@@ -336,12 +388,3 @@ class Registry:
                 abandoned += 1
             report["running_rebuilds"] = abandoned
         return report
-
-    def close(self):
-        self.conn.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()

@@ -65,16 +65,28 @@ activation.
   `VEKTORBRIDGE_DESTRUCTIVE_TOKEN`.
 - **Antivirus cannot be skipped**: `generate_all(..., scan=False)` raises
   rather than recording a clean verdict from a scan that never ran.
+- **Antivirus**: uses real `clamscan` when installed, otherwise a documented
+  hash-blocklist/behaviour fallback. The fallback never reports `clean` —
+  finding nothing is reported as `limited` ("heuristics found nothing, this
+  is not an antivirus verdict") and the manifest records
+  `static_check=...av-limited(...)`. Content the fallback cannot decode is
+  `unavailable` and blocks progression. Suspicious files are quarantined,
+  never silently deleted.
+- **Known-good retention**: each generation keeps a copy under
+  `<name>.versions/`; the newest `VEKTORBRIDGE_KEEP_VERSIONS` (default 5)
+  are retained and older ones pruned. An interrupted replace is recovered
+  from `.<name>.old` on the next run instead of leaving the live path missing.
 - **Retention**: captures, verification reports, and quarantine evidence are
   purged by `maintenance()` after `VEKTORBRIDGE_RETENTION_SECONDS`
   (default 7 days); the capture path calls it on every run.
 - **Fail closed**: a missing credential raises before any network call;
   401/403 raises `AuthenticationError`; retries are bounded and only for
   idempotent methods.
-- **Antivirus**: uses real `clamscan` when installed, otherwise a documented
-  hash-blocklist/behaviour fallback; the scanner that ran is recorded.
-  Unavailable scanning blocks progression; suspicious files are quarantined,
-  never silently deleted.
+- **Pinned connections**: the generated client resolves a host once,
+  validates *that address*, and opens the socket to that literal address
+  (SNI still uses the hostname), so a DNS answer that changes after
+  validation cannot redirect the connection. The registry database and its
+  WAL sidecars are `0600`.
 
 ## Usage
 

@@ -55,12 +55,14 @@ class _FakeOpener:
         self.calls.append(request)
         return _FakeResponse(self.body)
 
+    __call__ = open
+
 
 def _runner(module, expected=None):
     """A runner that really calls the generated client and reports evidence."""
     module._validate_destination = lambda url: url
     opener = _FakeOpener()
-    module._OPENER = opener
+    module._TRANSPORT = opener
     actual = module.list_jobs()
     return {
         "ok": True,

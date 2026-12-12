@@ -53,6 +53,16 @@ class ArtifactStateError(Exception):
     """An illegal lifecycle transition was attempted."""
 
 
+class ManifestError(ArtifactStateError):
+    """The artifact manifest exists but cannot be trusted (VB-23).
+
+    A manifest that is present but unreadable, not JSON, or not an object is
+    *not* treated as "no manifest yet": silently resetting the state to
+    ``GENERATED`` would let a corrupted artifact walk back into the approval
+    pipeline as if it had never been through it.
+    """
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -79,14 +89,24 @@ def _atomic_write_json(path, data):
 
 
 def read_manifest(out_dir):
+    """Read the manifest. Absent -> ``{}``; corrupt -> :class:`ManifestError`."""
     path = Path(out_dir) / MANIFEST_NAME
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ManifestError(f"artifact manifest is unreadable: {exc}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ManifestError(f"artifact manifest is corrupt: {exc}") from None
+    if not isinstance(data, dict):
+        raise ManifestError("artifact manifest must be a JSON object")
+    state = data.get("state", ArtifactState.GENERATED.value)
+    if not isinstance(state, str) or not state.strip():
+        raise ManifestError("artifact manifest has no usable state")
+    return data
 
 
 def write_manifest(out_dir, data):

@@ -38,12 +38,16 @@ __all__ = ["CodegenError", "GenerationError", "function_name",
            "generate_all", "static_check_client_code"]
 
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# Any brace-delimited segment is a placeholder, including names like
+# ``{id-name}`` that are not Python identifiers. Left un-matched, such a
+# segment was emitted into the request path verbatim (VB-18).
+_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
+_PLACEHOLDER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~%/\-{}$]*$")
 _ALLOWED_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 _ALLOWED_IMPORT_ROOTS = {
     "__future__", "json", "os", "urllib", "socket", "ipaddress", "time",
-    "logging", "hashlib",
+    "logging", "hashlib", "http", "io", "ssl",
 }
 _BANNED_CALLS = {"exec", "eval", "compile", "__import__", "open", "input"}
 _PY_KEYWORDS = set(keyword.kwlist) | set(getattr(keyword, "softkwlist", []))
@@ -73,6 +77,22 @@ def _py_str(value):
     return repr(str(value))
 
 
+def _safe_title(name, fallback="api"):
+    """A single-line, quote-free title for docstrings and README (VB-17).
+
+    ``spec.name`` comes from analysis of captured traffic, so it is untrusted
+    text. Embedded in a ``\"\"\"`` docstring it could terminate the string and
+    inject code, so every quote, newline, and control character is removed
+    before the title is emitted.
+    """
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(name or ""))
+    # Keep only characters that can never open/close a string, call, or
+    # statement; anything else is display noise for a title anyway.
+    text = re.sub(r"[^A-Za-z0-9 ._:/-]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .;:'\"-")
+    return (text[:120] or fallback)
+
+
 def _validate_header_name(name):
     if not _HEADER_TOKEN_RE.match(str(name)):
         raise CodegenError(f"unsafe header name rejected: {name!r}")
@@ -97,8 +117,11 @@ def _validate_endpoint(endpoint):
     if not path.startswith("/") or not _SAFE_PATH_RE.match(path):
         raise CodegenError(f"unsafe path template rejected: {path!r}")
     for name in _PLACEHOLDER_RE.findall(path):
-        if (not name.isidentifier() or name in _PY_KEYWORDS
-                or name.startswith("_") or name.endswith("_")):
+        if not _PLACEHOLDER_NAME_RE.match(name):
+            raise CodegenError(f"unsafe path placeholder rejected: {name!r}")
+        ident = _safe_identifier(name, fallback="")
+        if (not ident or not ident.isidentifier() or ident in _PY_KEYWORDS
+                or ident.startswith("_") or ident.endswith("_")):
             raise CodegenError(f"unsafe path placeholder rejected: {name!r}")
     return method, path
 
@@ -231,6 +254,9 @@ def _function_code(endpoint, name):
     for raw, ident, _type_name in path_params:
         lines.append(f"    path = path.replace({_py_str('{' + raw + '}')}, "
                      f"urllib.parse.quote(str({ident}), safe=''))")
+    lines.append('    if "{" in path or "}" in path:')
+    lines.append('        raise ValueError('
+                 'f"unsubstituted path placeholder: {path!r}")')
     lines.append('    headers = {"Accept": "application/json"}')
     lines.extend(_auth_header_lines(endpoint))
     if query_params or _query_auth_lines(endpoint):
@@ -279,7 +305,7 @@ def _preamble(spec, read_only):
     forbidden_literal = "\n".join(
         f"    {_py_str(network)}," for network in security.FORBIDDEN_NETWORKS)
     lines = [
-        f'"""Generated API client for {spec.name}.',
+        f'"""Generated API client for {_safe_title(spec.name)}.',
         "",
         f"Base URL: {base_url}",
         "",
@@ -291,11 +317,14 @@ def _preamble(spec, read_only):
         "from __future__ import annotations",
         "",
         "import hashlib",
+        "import http.client",
+        "import io",
         "import ipaddress",
         "import json",
         "import logging",
         "import os",
         "import socket",
+        "import ssl",
         "import time",
         "import urllib.error",
         "import urllib.parse",
@@ -391,14 +420,108 @@ def _preamble(spec, read_only):
         "    return url",
         "",
         "",
-        "class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):",
-        "    def redirect_request(self, req, fp, code, msg, headers, newurl):",
-        "        _validate_destination(newurl)",
-        "        return super().redirect_request(req, fp, code, msg, headers,",
-        "                                        newurl)",
+        "def _pin(host, port):",
+        '    """Resolve once and return an address that passed the IP checks (VB-15).',
+        "",
+        "    The returned value is a literal address. The socket is opened to",
+        "    that address, so a second DNS answer cannot move the connection to",
+        "    a different host after validation.",
+        '    """',
+        "    try:",
+        "        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)",
+        "    except OSError as exc:",
+        '        raise ForbiddenDestination(f"cannot resolve {host!r}: {exc}") from exc',
+        "    for info in infos:",
+        "        address = str(info[4][0])",
+        "        if not _is_forbidden_ip(address):",
+        "            return address",
+        '    raise ForbiddenDestination(f"host {host!r} has no permitted address")',
         "",
         "",
-        "_OPENER = urllib.request.build_opener(_SafeRedirectHandler())",
+        "def _send_pinned(address, host, port, parsed, method, data, headers,",
+        "                 timeout):",
+        '    """Send to a pinned address, keeping SNI/Host as the real hostname."""',
+        "    sock = socket.create_connection((address, port), timeout=timeout)",
+        "    try:",
+        "        if parsed.scheme == 'https':",
+        "            sock = ssl.create_default_context().wrap_socket(",
+        "                sock, server_hostname=host)",
+        "        connection = http.client.HTTPConnection(host, port,",
+        "                                                timeout=timeout)",
+        "        connection.sock = sock",
+        "        request_headers = dict(headers or {})",
+        "        request_headers.setdefault('Host', host)",
+        "        target = parsed.path or '/'",
+        "        if parsed.query:",
+        "            target += '?' + parsed.query",
+        "        connection.request(method, target, body=data,",
+        "                           headers=request_headers)",
+        "        response = connection.getresponse()",
+        "        return (response.status, response.reason, response.headers,",
+        "                response.read())",
+        "    finally:",
+        "        try:",
+        "            sock.close()",
+        "        except OSError:",
+        "            pass",
+        "",
+        "",
+        "class _Response:",
+        '    """Minimal response object for the pinned transport."""',
+        "",
+        "    def __init__(self, status, headers, body, url):",
+        "        self.status = status",
+        "        self.headers = headers",
+        "        self.url = url",
+        "        self._body = body",
+        "",
+        "    def read(self):",
+        "        return self._body",
+        "",
+        "    def getcode(self):",
+        "        return self.status",
+        "",
+        "    def __enter__(self):",
+        "        return self",
+        "",
+        "    def __exit__(self, *exc):",
+        "        return False",
+        "",
+        "",
+        "def _transport(request, timeout=TIMEOUT):",
+        '    """Send one request over a connection pinned to a validated address.',
+        "",
+        "    Every hop is validated, then the address the socket actually",
+        "    connects to is the address that was validated (VB-15, A-2),",
+        "    so a DNS change between check and connect cannot redirect it.",
+        '    """',
+        "    url = request.full_url",
+        "    method = request.get_method()",
+        "    data = request.data",
+        "    headers = dict(request.header_items())",
+        "    status, reason, response_headers, body = 0, '', {}, b''",
+        "    for _hop in range(5):",
+        "        _validate_destination(url)",
+        "        parsed = urllib.parse.urlparse(url)",
+        "        host = (parsed.hostname or '').lower()",
+        "        port = parsed.port or (443 if parsed.scheme == 'https' else 80)",
+        "        address = _pin(host, port)",
+        "        status, reason, response_headers, body = _send_pinned(",
+        "            address, host, port, parsed, method, data, headers, timeout)",
+        "        location = response_headers.get('Location') if status in (",
+        "            301, 302, 303, 307, 308) else None",
+        "        if not location:",
+        "            break",
+        "        url = urllib.parse.urljoin(url, location)",
+        "        if status == 303 or (status in (301, 302) and method == 'POST'):",
+        "            method, data = 'GET', None",
+        "    if status >= 400:",
+        "        raise urllib.error.HTTPError(url, status, reason or 'error',",
+        "                                     response_headers, io.BytesIO(body))",
+        "    return _Response(status, response_headers, body, url)",
+        "",
+        "",
+        "_TRANSPORT = _transport",
         "",
         "",
         "def _approval_record():",
@@ -481,7 +604,7 @@ def _preamble(spec, read_only):
         "                                     headers=request_headers,",
         "                                     method=method)",
         "        try:",
-        "            with _OPENER.open(req, timeout=timeout) as resp:",
+        "            with _TRANSPORT(req, timeout) as resp:",
         "                raw = resp.read().decode('utf-8', errors='replace')",
         "                content_type = resp.headers.get_content_type()",
         "            break",
@@ -497,7 +620,17 @@ def _preamble(spec, read_only):
         "                continue",
         "            raise ApiError(",
         '                f"request failed: {method} {path} -> HTTP {exc.code}") from exc',
-        "        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:",
+        "        except urllib.error.URLError as exc:",
+        "            last_error = exc",
+        "            if attempt < attempts:",
+        "                time.sleep(RETRY_BACKOFF * (2 ** attempt))",
+        "                _validate_destination(url)",
+        "                continue",
+        "            raise ApiError(",
+        '                f"request failed: {method} {path} -> {exc}") from exc',
+        "        except OSError as exc:",
+        "            # socket/ssl errors are not URLError subclasses; folding them",
+        "            # in keeps one predictable failure type for callers.",
         "            last_error = exc",
         "            if attempt < attempts:",
         "                time.sleep(RETRY_BACKOFF * (2 ** attempt))",
@@ -549,8 +682,13 @@ def static_check_client_code(code, filename="api_client.py"):
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr.endswith("__"):
                 raise CodegenError(f"dunder attribute in generated code: {node.attr}")
-    # Compile to bytecode as a second, independent check.
-    compile(code, filename, "exec")
+    # Compile to bytecode as a second, independent check. ``compile`` can
+    # raise on source ``ast.parse`` accepts (and vice versa), so both errors
+    # are converted rather than escaping as raw SyntaxError (VB-16).
+    try:
+        compile(code, filename, "exec")
+    except (SyntaxError, ValueError) as exc:
+        raise CodegenError(f"generated code does not compile: {exc}") from None
     return True
 
 
@@ -595,7 +733,7 @@ def generate_readme(spec):
     first = _first_read_endpoint(spec)
     names = _unique_names(spec.endpoints)
     lines = [
-        f"# {spec.name} — API client",
+        f"# {_safe_title(spec.name)} — API client",
         "",
         f"Base URL: `{spec.base_url}`",
         "",
@@ -702,7 +840,49 @@ def _known_good_copy(out, parent):
         target = versions / f"{stamp}-{counter}"
         counter += 1
     shutil.copytree(out, target)
+    _prune_versions(versions)
     return target
+
+
+def _keep_versions():
+    """How many known-good copies to retain (VB-22)."""
+    try:
+        keep = int(os.environ.get("VEKTORBRIDGE_KEEP_VERSIONS", "5"))
+    except ValueError:
+        keep = 5
+    return max(1, keep)
+
+
+def _prune_versions(versions):
+    """Delete the oldest known-good copies beyond the retention count (VB-22).
+
+    Without this, every regeneration adds a full copy of the client and the
+    directory grows without limit.
+    """
+    keep = _keep_versions()
+    entries = sorted((path for path in Path(versions).iterdir()
+                      if path.is_dir()), key=lambda path: path.name)
+    for stale in entries[:-keep]:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def recover_interrupted_generation(out_dir):
+    """Restore a live directory left behind by a crash mid-swap (VB-20).
+
+    The swap is two renames: live -> ``.<name>.old``, then staging -> live. A
+    crash between them leaves the live path missing and the previous version
+    under the backup name. This puts it back before anything else runs, so the
+    artifact is never silently lost.
+    """
+    out = Path(out_dir)
+    stale = out.parent / f".{out.name}.old"
+    if not stale.exists():
+        return None
+    if out.exists():
+        shutil.rmtree(stale, ignore_errors=True)
+        return None
+    os.replace(stale, out)
+    return out
 
 
 def generate_all(spec, out_dir, read_only=True, scan=True):
@@ -724,13 +904,18 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
     out = Path(out_dir)
     parent = out.parent
     parent.mkdir(parents=True, exist_ok=True)
+    recover_interrupted_generation(out)
     content = {
         "api_client.py": generate_client_code(spec, read_only=read_only),
         "README.md": generate_readme(spec),
         "example_usage.py": generate_example(spec),
     }
     static_check_client_code(content["api_client.py"], filename="api_client.py")
-    compile(content["example_usage.py"], "example_usage.py", "exec")
+    try:
+        compile(content["example_usage.py"], "example_usage.py", "exec")
+    except (SyntaxError, ValueError) as exc:
+        raise GenerationError(
+            f"generated example does not compile: {exc}") from None
 
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging-",
                                     dir=str(parent)))
@@ -764,19 +949,26 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
         }
         write_manifest(staging, manifest)
         scanners = sorted({item["scanner"] for item in scanner_evidence})
+        statuses = sorted({item["status"] for item in scanner_evidence})
+        # VB-13: only a real antivirus engine may produce a "scanned" claim.
+        # Heuristic screening is recorded as limited so the manifest never
+        # says a file was checked by an engine that is not installed.
+        if statuses == ["clean"]:
+            verdict = "av-scanned(" + ",".join(scanners) + ")"
+        else:
+            verdict = ("av-limited(" + ",".join(scanners) + ";"
+                       + ",".join(statuses) + ")")
         set_state(staging, ArtifactState.STATIC_CHECKED,
                   static_checked_at=utc_now(),
-                  static_check="compiled+ast-inspected+av-scanned("
-                               + ",".join(scanners) + ")")
+                  static_check="compiled+ast-inspected+" + verdict)
 
         if out.exists():
             backup = _known_good_copy(out, parent)
-            old = parent / f".{out.name}.old-{os.getpid()}"
-            if old.exists():
-                shutil.rmtree(old)
-            os.replace(out, old)
+            old = parent / f".{out.name}.old"
         else:
             old = None
+        if old is not None:
+            os.replace(out, old)
         try:
             os.replace(staging, out)
         except BaseException:
