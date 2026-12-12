@@ -194,8 +194,10 @@ class _StdlibExtractor(HTMLParser):
         self._stack.append({"tag": tag, "attrs": dict(attrs), "text": ""})
 
     def handle_data(self, data):
-        if self._stack:
-            self._stack[-1]["text"] += data
+        # Accumulate for every open ancestor so nested markup keeps its text
+        # (``<h1>Price: <b>$10</b></h1>`` must not lose ``$10``).
+        for node in self._stack:
+            node["text"] += data
 
     def handle_endtag(self, tag):
         for index in range(len(self._stack) - 1, -1, -1):
@@ -302,10 +304,21 @@ def provenance_for(fields, source_url, rules, verified_at=""):
     return provenance
 
 
+def _origin_of(url):
+    parsed = urlparse(str(url))
+    scheme = (parsed.scheme or "").lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, (parsed.hostname or "").lower(), parsed.port or default_port
+
+
 def scrape(target_url, policy, html, rules, render_fallback=None,
            approved_render=False, allow_beautifulsoup=False):
     """Policy-check then extract. Rendered content needs a separate approval."""
-    policy.check()
+    if _origin_of(target_url) != _origin_of(policy.target_url):
+        raise ScrapingError(
+            f"refusing to scrape {target_url!r}: the policy authorizes "
+            f"{policy.target_url!r}")
+    policy.check(urlparse(str(target_url)).path or "/")
     if not html and render_fallback is not None:
         if not approved_render:
             raise ScrapingError(

@@ -55,9 +55,11 @@ def test_har_load_from_dict_and_extract_requests():
 def test_endpoint_dedup():
     spec = analyze(BEARER_HAR)
     keys = {(e.origin, e.method, e.path) for e in spec.endpoints}
+    # /v1/jobs/42 was observed exactly once, so it stays literal (VB-10):
+    # a single observation is not proof that a numeric segment varies.
     assert keys == {("https://api.example.com", "GET", "/v1/jobs"),
                     ("https://api.example.com", "POST", "/v1/jobs"),
-                    ("https://api.example.com", "GET", "/v1/jobs/{id}")}
+                    ("https://api.example.com", "GET", "/v1/jobs/42")}
     jobs = _endpoint(spec, "GET", "/v1/jobs")
     assert jobs.query_params == ["page", "limit"]
 

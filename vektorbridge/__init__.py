@@ -20,11 +20,13 @@ from .models import (ApiSpec, AuthInfo, Endpoint, FieldProvenance,
                      RISK_DESTRUCTIVE, RISK_READ, RISK_WRITE,
                      risk_for_method)
 from .pipeline import (ApprovalError, PipelineError, VerificationError,
-                       activate_client, approve_client, generate, preflight,
+                       activate_client, approval_env, approve_client,
+                       generate, maintenance, preflight, retention_window,
                        rollback_client, run_capture, verify_live)
 from .registry import LeaseError, Registry, RegistryError
-from .security import (ScanResult, SecurityError, TargetPolicy,
-                       validate_public_url, redact_har, scan_file)
+from .security import (FORBIDDEN_NETWORKS, ScanResult, SecurityError,
+                       TargetPolicy, is_sensitive_key, redact_har, redact_url,
+                       scan_file, validate_public_url)
 
 __version__ = "0.2.0"
 
@@ -42,9 +44,10 @@ __all__ = [
     "detect_auth_requirements", "extract_requests", "load_har",
     "template_path",
     "PipelineError", "VerificationError", "ApprovalError", "activate_client",
-    "approve_client", "generate", "preflight", "rollback_client",
-    "run_capture", "verify_live",
+    "approval_env", "approve_client", "generate", "maintenance", "preflight",
+    "retention_window", "rollback_client", "run_capture", "verify_live",
     "LeaseError", "Registry", "RegistryError",
-    "ScanResult", "SecurityError", "TargetPolicy", "validate_public_url",
-    "redact_har", "scan_file",
+    "FORBIDDEN_NETWORKS", "ScanResult", "SecurityError", "TargetPolicy",
+    "is_sensitive_key", "redact_url", "validate_public_url", "redact_har",
+    "scan_file",
 ]

@@ -1,7 +1,9 @@
 """Generated-code safety and runtime authorization tests (B-01, B-04, S-03)."""
 
+import hashlib
 import importlib.util
 import json
+import time
 import urllib.error
 from pathlib import Path
 
@@ -15,6 +17,17 @@ from vektorbridge.models import ApiSpec, AuthInfo, Endpoint
 FIXTURES = Path(__file__).parent / "fixtures"
 BEARER_HAR = FIXTURES / "bearer_api.har"
 COMBINED_HAR = FIXTURES / "combined_auth.har"
+
+
+def approval_record(token, scope=("write", "destructive"), expires_in=3600):
+    """Synthetic approval record shaped like the one the pipeline records."""
+    return json.dumps({
+        "approver": "Wallace",
+        "scope": list(scope),
+        "expires_at_epoch": int(time.time()) + expires_in,
+        "token_sha256": hashlib.sha256(
+            token.encode("utf-8")).hexdigest(),
+    })
 
 
 def _load_client(tmp_path, spec, name="api_client.py"):
@@ -180,6 +193,8 @@ def test_mutation_allowed_after_explicit_activation(tmp_path, monkeypatch):
     monkeypatch.setenv("API_EXAMPLE_COM_BEARER_TOKEN", "tok")
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "approval")
+    monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
+                       approval_record("approval"))
     opener = FakeOpener([json.dumps({"id": 1}).encode()])
     client._OPENER = opener
     result = client.create_job(title="Engineer", salary=90000)
@@ -198,6 +213,8 @@ def test_destructive_requires_separate_authorization(tmp_path, monkeypatch):
     client._validate_destination = lambda url: url
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "approval")
+    monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
+                       approval_record("approval"))
     opener = FakeOpener()
     client._OPENER = opener
     with pytest.raises(client.PermissionDenied):
@@ -244,6 +261,8 @@ def test_combined_cookie_and_csrf_sent(tmp_path, monkeypatch):
     monkeypatch.setenv("API_EXAMPLE_COM_CSRF_TOKEN", "csrf-abc")
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "approval")
+    monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
+                       approval_record("approval"))
     opener = FakeOpener([json.dumps({"id": 2}).encode()])
     client._OPENER = opener
     client.create_item(name="Widget", qty=3)
@@ -289,6 +308,8 @@ def test_non_idempotent_not_retried(tmp_path, monkeypatch):
     monkeypatch.setenv("API_EXAMPLE_COM_BEARER_TOKEN", "tok")
     monkeypatch.setenv("VEKTORBRIDGE_ENABLE_WRITES", "1")
     monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_TOKEN", "approval")
+    monkeypatch.setenv("VEKTORBRIDGE_APPROVAL_RECORD",
+                       approval_record("approval"))
     error = urllib.error.HTTPError("u", 500, "e", None, None)
     opener = FakeOpener(errors=[error])
     client._OPENER = opener

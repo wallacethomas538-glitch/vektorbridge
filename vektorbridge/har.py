@@ -241,8 +241,12 @@ def _looks_like_version(segment):
     return bool(_VERSION_RE.match(segment) or _BARE_VERSION_RE.match(segment))
 
 
+def _is_opaque_id(segment):
+    return bool(_UUID_RE.match(segment) or _LONG_HEX_RE.match(segment))
+
+
 def _is_id_segment(segment, allow_static_numeric=True, confirmed=False):
-    if _UUID_RE.match(segment) or _LONG_HEX_RE.match(segment):
+    if _is_opaque_id(segment):
         return True
     if _looks_like_version(segment):
         return False
@@ -290,11 +294,12 @@ def template_path(path, id_positions=None, allow_static_numeric=True,
     varying = set(id_positions or ())
     rendered = []
     for position, segment in enumerate(segments):
+        origin_confirmed = position in confirmed or position in varying
         if segment and _is_id_segment(
                 segment, allow_static_numeric=allow_static_numeric,
-                confirmed=position in confirmed):
-            if position in varying or position in confirmed or \
-                    allow_static_numeric:
+                confirmed=origin_confirmed):
+            if (_is_opaque_id(segment) or position in varying
+                    or position in confirmed or allow_static_numeric):
                 rendered.append("{id}")
                 continue
         rendered.append(segment)
@@ -407,13 +412,20 @@ def _type_name(value):
 
 
 def dedupe_endpoints(requests):
-    """Collapse requests into one Endpoint per origin + method + path."""
+    """Collapse requests into one Endpoint per origin + method + path.
+
+    A numeric segment only becomes ``{id}`` when two distinct values were
+    observed at that position (VB-10 / M-03), so a single observation such as
+    ``/archive/2024`` or ``/v1/jobs/42`` stays literal instead of being
+    generalised into an endpoint that was never seen.
+    """
     varying = infer_id_positions(requests)
     grouped = {}
     for req in requests:
         segments = req.path.split("/")
         positions = varying.get((req.origin, req.method, len(segments)), set())
-        template = template_path(req.path, id_positions=positions)
+        template = template_path(req.path, id_positions=positions,
+                                 allow_static_numeric=False)
         key = (req.origin, req.method, template)
         endpoint = grouped.get(key)
         if endpoint is None:

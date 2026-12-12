@@ -182,7 +182,8 @@ class RebuildManager:
     """
 
     def __init__(self, registry, site_id, client_id=None, cooldown_s=300.0,
-                 retry=None, breaker=None, clock=time.monotonic):
+                 retry=None, breaker=None, clock=time.monotonic,
+                 lease_ttl_s=300):
         self.registry = registry
         self.site_id = site_id
         self.client_id = client_id or f"site:{site_id}"
@@ -190,6 +191,7 @@ class RebuildManager:
         self.retry = retry or RetryPolicy()
         self.breaker = breaker or CircuitBreaker()
         self.clock = clock
+        self.lease_ttl_s = lease_ttl_s
         self._last_attempt = None
         self._last_outcome = None
 
@@ -206,15 +208,24 @@ class RebuildManager:
             raise HealthError(
                 f"rebuild cooldown active for {self.cooldown_remaining():.0f}s")
         try:
-            self.registry.acquire_lease(self.client_id, owner)
+            self.registry.acquire_lease(
+                self.client_id, owner, ttl_s=self.lease_ttl_s)
         except LeaseError:
             raise HealthError("another rebuild already holds the lease") from None
         active = self.registry.get_active(self.site_id)
         rebuild_id = self.registry.start_rebuild(
-            self.site_id, from_version=active["version"] if active else None)
+            self.site_id, from_version=active["version"] if active else None,
+            lease_client=self.client_id)
         self._last_attempt = self.clock()
+
+        def run_attempt():
+            # Renew before every attempt so retries cannot outlive the lease.
+            self.registry.renew_lease(
+                self.client_id, owner, ttl_s=self.lease_ttl_s)
+            return rebuild_fn()
+
         try:
-            result = self.retry.run(rebuild_fn)
+            result = self.retry.run(run_attempt)
         except Exception as exc:
             self.registry.finish_rebuild(rebuild_id, "failed", str(exc))
             self.breaker.record_failure()

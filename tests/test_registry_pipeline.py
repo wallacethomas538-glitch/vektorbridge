@@ -1,5 +1,6 @@
 """Registry transactions, artifact states, and transactional generation."""
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -10,17 +11,64 @@ import pytest
 
 from vektorbridge import analyze
 from vektorbridge.artifacts import (ArtifactState, ArtifactStateError,
-                                    current_state, set_state)
+                                    current_state, read_manifest, set_state)
 from vektorbridge.codegen import GenerationError, generate_all
 from vektorbridge.pipeline import (ApprovalError, VerificationError,
-                                   activate_client, approve_client,
-                                   pipeline_stages, rollback_client,
-                                   verify_live)
+                                   activate_client, approval_env,
+                                   approve_client, pipeline_stages,
+                                   rollback_client, verify_live)
 from vektorbridge.registry import LeaseError, Registry, RegistryError
 from vektorbridge.security import ScanResult
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BEARER_HAR = FIXTURES / "bearer_api.har"
+
+
+class _FakeHeaders:
+    def get_content_type(self):
+        return "application/json"
+
+
+class _FakeResponse:
+    def __init__(self, body):
+        self.body = body
+        self.headers = _FakeHeaders()
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeOpener:
+    """Stand-in transport so verification exercises a real client function."""
+
+    def __init__(self, body=b'{"jobs": [1]}'):
+        self.body = body
+        self.calls = []
+
+    def open(self, request, timeout=None):
+        self.calls.append(request)
+        return _FakeResponse(self.body)
+
+
+def _runner(module, expected=None):
+    """A runner that really calls the generated client and reports evidence."""
+    module._validate_destination = lambda url: url
+    opener = _FakeOpener()
+    module._OPENER = opener
+    actual = module.list_jobs()
+    return {
+        "ok": True,
+        "expected": expected if expected is not None else actual,
+        "actual": actual,
+        "evidence": {"requests": len(opener.calls),
+                     "url": opener.calls[0].full_url if opener.calls else ""},
+    }
 
 
 def test_registry_version_and_active_pointer(tmp_path):
@@ -134,14 +182,15 @@ def test_states_cannot_skip_forward(tmp_path):
         approve_client(out, "Wallace")
 
 
-def test_verify_approve_activate_and_rollback(tmp_path):
+def test_verify_approve_activate_and_rollback(tmp_path, monkeypatch):
+    monkeypatch.setenv("API_EXAMPLE_COM_BEARER_TOKEN", "tok")
     out = _generated(tmp_path)
-    report = verify_live(out, lambda module: {
-        "ok": True, "expected": {"jobs": 1}, "actual": {"jobs": 1},
-        "evidence": {"source": "mock"}})
-    assert report["expected"] == {"jobs": 1}
+    report = verify_live(out, lambda module: _runner(
+        module, expected={"jobs": [1]}))
+    assert report["expected"] == {"jobs": [1]}
+    assert report["client_calls"] >= 1
     assert current_state(out) == ArtifactState.LIVE_VERIFIED
-    approve_client(out, "Wallace", "reviewed")
+    approve_client(out, "Wallace", "reviewed", token="synthetic-approval")
     assert current_state(out) == ArtifactState.APPROVED
     activate_client(out)
     assert current_state(out) == ArtifactState.ACTIVE

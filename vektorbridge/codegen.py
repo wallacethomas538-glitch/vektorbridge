@@ -43,7 +43,7 @@ _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~%/\-{}$]*$")
 _ALLOWED_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 _ALLOWED_IMPORT_ROOTS = {
     "__future__", "json", "os", "urllib", "socket", "ipaddress", "time",
-    "logging",
+    "logging", "hashlib",
 }
 _BANNED_CALLS = {"exec", "eval", "compile", "__import__", "open", "input"}
 _PY_KEYWORDS = set(keyword.kwlist) | set(getattr(keyword, "softkwlist", []))
@@ -269,9 +269,15 @@ def _preamble(spec, read_only):
         all_origins[0] if all_origins else "https://invalid.example")
     hosts = sorted({urlparse(o).hostname for o in all_origins
                     if urlparse(o).hostname})
+    secure_hosts = sorted({urlparse(o).hostname for o in all_origins
+                           if urlparse(o).hostname
+                           and urlparse(o).scheme.lower() == "https"})
     origins_literal = ",\n".join(
         f"    {_py_str(origin)}: {_py_str(origin)}" for origin in all_origins)
     hosts_literal = ", ".join(_py_str(h) for h in hosts)
+    secure_hosts_literal = ", ".join(_py_str(h) for h in secure_hosts)
+    forbidden_literal = "\n".join(
+        f"    {_py_str(network)}," for network in security.FORBIDDEN_NETWORKS)
     lines = [
         f'"""Generated API client for {spec.name}.',
         "",
@@ -284,6 +290,7 @@ def _preamble(spec, read_only):
         "",
         "from __future__ import annotations",
         "",
+        "import hashlib",
         "import ipaddress",
         "import json",
         "import logging",
@@ -301,9 +308,16 @@ def _preamble(spec, read_only):
         origins_literal,
         "}",
         f"ALLOWED_HOSTS = {{{hosts_literal}}}",
+        f"SECURE_HOSTS = {{{secure_hosts_literal}}}",
         "MAX_RETRIES = 2",
         "RETRY_BACKOFF = 1.0",
         "TIMEOUT = 30",
+        "",
+        "",
+        "FORBIDDEN_NETWORKS = (",
+        forbidden_literal,
+        ")",
+        "_FORBIDDEN = tuple(ipaddress.ip_network(n) for n in FORBIDDEN_NETWORKS)",
         "",
         "",
         "class ApiError(RuntimeError):",
@@ -342,13 +356,16 @@ def _preamble(spec, read_only):
         "        return True",
         "    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:",
         "        ip = ip.ipv4_mapped",
+        "    for network in _FORBIDDEN:",
+        "        if ip in network:",
+        "            return True",
         "    return bool(ip.is_private or ip.is_loopback or ip.is_link_local",
         "                or ip.is_reserved or ip.is_multicast",
-        "                or ip.is_unspecified)",
+        "                or ip.is_unspecified or not ip.is_global)",
         "",
         "",
         "def _validate_destination(url):",
-        '    """Revalidate every navigation, including redirects (B-03)."""',
+        '    """Revalidate every navigation, including redirects (B-03, A-2)."""',
         "    parsed = urllib.parse.urlparse(url)",
         "    if parsed.scheme not in ('http', 'https'):",
         "        raise ForbiddenDestination(",
@@ -359,6 +376,9 @@ def _preamble(spec, read_only):
         "    if not host or host not in ALLOWED_HOSTS:",
         "        raise ForbiddenDestination(",
         '            f"host {host!r} is not in the approved allowlist")',
+        "    if host in SECURE_HOSTS and parsed.scheme != 'https':",
+        "        raise ForbiddenDestination(",
+        '            f"refusing to downgrade {host!r} to {parsed.scheme!r}")',
         "    port = parsed.port or (443 if parsed.scheme == 'https' else 80)",
         "    try:",
         "        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)",
@@ -381,8 +401,46 @@ def _preamble(spec, read_only):
         "_OPENER = urllib.request.build_opener(_SafeRedirectHandler())",
         "",
         "",
+        "def _approval_record():",
+        '    """The approval record produced by the approval stage (VB-08)."""',
+        "    raw = os.environ.get('VEKTORBRIDGE_APPROVAL_RECORD')",
+        "    if not raw:",
+        "        return {}",
+        "    try:",
+        "        data = json.loads(raw)",
+        "    except ValueError:",
+        "        return {}",
+        "    return data if isinstance(data, dict) else {}",
+        "",
+        "",
+        "def _require_approval(token_var, risk):",
+        '    """Bind the token to the recorded value, scope, and expiry."""',
+        "    token = os.environ.get(token_var)",
+        "    if not token:",
+        "        raise PermissionDenied(",
+        '            f"missing {token_var}; mutating operation not approved")',
+        "    record = _approval_record()",
+        "    if not record:",
+        "        raise PermissionDenied(",
+        '            "no approval record is present; run the approval stage")',
+        "    scope = record.get('scope') or []",
+        "    if not isinstance(scope, list) or risk not in scope:",
+        "        raise PermissionDenied(",
+        '            f"approval does not cover {risk} operations")',
+        "    try:",
+        "        expires = float(record.get('expires_at_epoch') or 0)",
+        "    except (TypeError, ValueError):",
+        "        expires = 0.0",
+        "    if expires <= time.time():",
+        '        raise PermissionDenied("approval has expired; approve again")',
+        "    digest = hashlib.sha256(token.encode('utf-8')).hexdigest()",
+        "    if digest != record.get('token_sha256'):",
+        "        raise PermissionDenied(",
+        '            "token does not match the recorded approval")',
+        "",
+        "",
         "def _authorize(method, path, risk):",
-        '    """Enforce read-only default and approval gates (B-04)."""',
+        '    """Enforce read-only default and approval gates (B-04, VB-08)."""',
         "    if risk == 'read':",
         "        return",
         "    if READ_ONLY and os.environ.get('VEKTORBRIDGE_ENABLE_WRITES') != '1':",
@@ -396,9 +454,7 @@ def _preamble(spec, read_only):
         "    token_var = ('VEKTORBRIDGE_DESTRUCTIVE_TOKEN'",
         "                 if risk == 'destructive'",
         "                 else 'VEKTORBRIDGE_APPROVAL_TOKEN')",
-        "    if not os.environ.get(token_var):",
-        "        raise PermissionDenied(",
-        '            f"missing {token_var}; mutating operation not approved")',
+        "    _require_approval(token_var, risk)",
         "    logging.getLogger('vektorbridge.client').info(",
         '        "approved operation method=%s path=%s risk=%s", method, path, risk)',
         "",
@@ -515,18 +571,22 @@ def _first_read_endpoint(spec):
 
 
 def _example_args(endpoint):
+    """Example arguments built from the same unique plan as the client (A-4).
+
+    Reusing ``_param_plan`` guarantees the example never emits duplicate
+    keyword arguments when a path parameter and a query/body field sanitise to
+    the same identifier.
+    """
+    path_params, query_params, body_params = _param_plan(endpoint)
     args = []
-    for raw in _PLACEHOLDER_RE.findall(endpoint.path):
-        ident = _safe_identifier(raw, "id")
-        args.append(f"{ident}=%s" % _py_str("example-id"))
-    for raw in endpoint.query_params:
-        ident = _safe_identifier(raw, "query")
-        args.append(f"{ident}=%s" % _py_str("example"))
-    for raw in endpoint.body_fields:
-        type_name = (endpoint.body_types or {}).get(raw, "str")
+    for _raw, ident, _type_name in path_params:
+        args.append(f"{ident}={_py_str('example-id')}")
+    for _raw, ident, _type_name in query_params:
+        args.append(f"{ident}={_py_str('example')}")
+    for _raw, ident, type_name in body_params:
         value = {"int": "0", "float": "0.0", "bool": "False",
                  "list": "[]", "dict": "{}"}.get(type_name, _py_str("example"))
-        args.append(f"{_safe_identifier(raw, 'field')}={value}")
+        args.append(f"{ident}={value}")
     return args
 
 
@@ -652,7 +712,15 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
     always preserved under ``<name>.versions/``; a failure restores it (S-05).
     Artifacts move GENERATED -> STATIC_CHECKED here; live verification and
     approval remain explicit later stages (S-04).
+
+    Antivirus scanning may not be skipped (A-1): an unscanned artifact could
+    otherwise reach ``STATIC_CHECKED`` and be approved and activated with a
+    false "clean" claim.
     """
+    if not scan:
+        raise GenerationError(
+            "antivirus scanning cannot be skipped: an unscanned artifact may "
+            "never advance to STATIC_CHECKED")
     out = Path(out_dir)
     parent = out.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -695,9 +763,11 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
                          "at": utc_now()}],
         }
         write_manifest(staging, manifest)
+        scanners = sorted({item["scanner"] for item in scanner_evidence})
         set_state(staging, ArtifactState.STATIC_CHECKED,
                   static_checked_at=utc_now(),
-                  static_check="compiled+ast-inspected+av-scanned")
+                  static_check="compiled+ast-inspected+av-scanned("
+                               + ",".join(scanners) + ")")
 
         if out.exists():
             backup = _known_good_copy(out, parent)

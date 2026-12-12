@@ -140,14 +140,19 @@ def _first_action(page, method_name, selectors, *args):
         f"{last_error}")
 
 
-def execute_goal(page, plan, evidence=None):
-    """Drive the plan on a page-like object; returns executed step records."""
+def execute_goal(page, plan, evidence=None, timeout_ms=None):
+    """Drive the plan on a page-like object; returns executed step records.
+
+    ``timeout_ms`` is the caller's navigation deadline (A-5); it is honoured
+    for page loads instead of a hard-coded value.
+    """
     evidence = evidence if evidence is not None else []
+    timeout = timeout_ms if timeout_ms else 30000
     executed = []
     for step in plan:
         record = {"action": step.action}
         if step.action == "goto":
-            page.goto(step.url, timeout=30000)
+            page.goto(step.url, timeout=timeout)
             record["url"] = page.url
         elif step.action == "fill":
             record["selector"] = _first_action(page, "fill", step.selectors,
@@ -160,7 +165,7 @@ def execute_goal(page, plan, evidence=None):
         elif step.action == "click":
             record["selector"] = _first_action(page, "click", step.selectors)
         elif step.action == "wait_for_load":
-            page.wait_for_load_state("networkidle", timeout=30000)
+            page.wait_for_load_state("networkidle", timeout=timeout)
         elif step.action == "wait":
             page.wait_for_timeout(step.ms)
         elif step.action == "scroll":
@@ -177,7 +182,7 @@ def execute_goal(page, plan, evidence=None):
                     break
                 pages += 1
                 record.setdefault("selectors", []).append(selector)
-                page.wait_for_load_state("networkidle", timeout=30000)
+                page.wait_for_load_state("networkidle", timeout=timeout)
             record["pages"] = pages
         else:
             raise CaptureError(f"unknown capture step: {step.action!r}")
@@ -185,6 +190,28 @@ def execute_goal(page, plan, evidence=None):
         executed.append(record)
         evidence.append({"action": step.action, "url": record["url"]})
     return executed
+
+
+_URL_KEYS = {"url", "start_url", "final_url", "referer", "referrer"}
+
+
+def _redact_evidence_urls(node):
+    """Strip credential query values from every URL before evidence is stored.
+
+    The HAR is redacted, but the ``.evidence.json`` sidecar is written
+    separately and must not become a bypass around that check.
+    """
+    if isinstance(node, dict):
+        result = {}
+        for key, value in node.items():
+            if key in _URL_KEYS and isinstance(value, str):
+                result[key] = security.redact_url(value)
+            else:
+                result[key] = _redact_evidence_urls(value)
+        return result
+    if isinstance(node, list):
+        return [_redact_evidence_urls(item) for item in node]
+    return node
 
 
 def make_route_handler(policy):
@@ -308,7 +335,8 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
                 page.on("request", lambda request: evidence.append(
                     {"action": "request", "url": request.url}))
                 try:
-                    executed = execute_goal(page, plan, evidence)
+                    executed = execute_goal(
+                        page, plan, evidence, timeout_ms=int(timeout_s * 1000))
                     page.wait_for_timeout(500)
                     final_url = getattr(page, "url", start_url)
                     policy.check(final_url)
@@ -332,13 +360,15 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
         raw.unlink(missing_ok=True)
         raise
     capture_evidence = har.with_suffix(har.suffix + ".evidence.json")
-    security.secure_write_text(capture_evidence, json.dumps({
+    evidence_doc = _redact_evidence_urls({
         "goal": goal,
         "start_url": start_url,
         "final_url": final_url,
         "steps": executed,
         "network_events": evidence,
-    }, indent=2), mode=0o600)
+    })
+    security.secure_write_text(capture_evidence, json.dumps(
+        evidence_doc, indent=2), mode=0o600)
     return har
 
 

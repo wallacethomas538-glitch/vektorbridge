@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS rebuild_history (
     result TEXT NOT NULL,
     reason TEXT,
     from_version TEXT,
-    to_version TEXT
+    to_version TEXT,
+    lease_client TEXT
 );
 CREATE TABLE IF NOT EXISTS verifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,7 +106,17 @@ class Registry:
         self.conn.execute("PRAGMA busy_timeout=5000")
         with self.conn:
             self.conn.executescript(_SCHEMA)
+        self._migrate()
         self.recover()
+
+    def _migrate(self):
+        """Add columns introduced after the first schema without data loss."""
+        columns = {row["name"] for row in self.conn.execute(
+            "PRAGMA table_info(rebuild_history)")}
+        if "lease_client" not in columns:
+            with self.conn:
+                self.conn.execute(
+                    "ALTER TABLE rebuild_history ADD COLUMN lease_client TEXT")
 
     # --- sites and versions ------------------------------------------------
     def upsert_site(self, canonical_url, name):
@@ -166,6 +177,12 @@ class Registry:
                 "updated_at = excluded.updated_at",
                 (site_id, version_id, _now()))
 
+    def clear_active(self, site_id):
+        """Remove the active pointer, used when a failed activation is undone."""
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM active_pointer WHERE site_id = ?", (site_id,))
+
     def get_active(self, site_id):
         row = self.conn.execute(
             "SELECT v.* FROM active_pointer a "
@@ -196,12 +213,12 @@ class Registry:
                 "DELETE FROM candidate_pointer WHERE site_id = ?", (site_id,))
 
     # --- history and evidence ---------------------------------------------
-    def start_rebuild(self, site_id, from_version=None):
+    def start_rebuild(self, site_id, from_version=None, lease_client=None):
         with self.conn:
             cursor = self.conn.execute(
                 "INSERT INTO rebuild_history (site_id, started_at, result, "
-                "from_version) VALUES (?, ?, 'running', ?)",
-                (site_id, _now(), from_version))
+                "from_version, lease_client) VALUES (?, ?, 'running', ?, ?)",
+                (site_id, _now(), from_version, lease_client))
             return cursor.lastrowid
 
     def finish_rebuild(self, rebuild_id, result, reason=None,
@@ -268,11 +285,24 @@ class Registry:
             "expires_at > ?", (client_id, time.time())).fetchone()
         return row is not None
 
+    def renew_lease(self, client_id, owner, ttl_s=300):
+        """Extend a lease this owner still holds; raises LeaseError if lost."""
+        now = time.time()
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE rebuild_leases SET expires_at = ? WHERE client_id = ? "
+                "AND owner = ?", (now + ttl_s, client_id, owner))
+            if cursor.rowcount != 1:
+                raise LeaseError(
+                    f"rebuild lease for {client_id} is not held by {owner}")
+
     def recover(self):
         """Release expired leases and repair dangling pointers.
 
         Called on construction so a crash mid-rebuild cannot leave a site
-        permanently locked or pointing at a missing version.
+        permanently locked or pointing at a missing version. A rebuild that is
+        still running while another process holds its live lease is left alone
+        (VB-07): only expired or owner-less jobs are marked abandoned.
         """
         report = {"expired_leases": 0, "dangling_active": 0,
                   "dangling_candidate": 0, "running_rebuilds": 0}
@@ -287,11 +317,24 @@ class Registry:
                     f"DELETE FROM {table} WHERE version_id NOT IN "
                     "(SELECT id FROM client_versions)")
                 report[key] = cursor.rowcount
-            cursor = self.conn.execute(
-                "UPDATE rebuild_history SET result = 'abandoned', "
-                "finished_at = ?, reason = 'process restart' "
-                "WHERE result = 'running'", (_now(),))
-            report["running_rebuilds"] = cursor.rowcount
+            live_leases = {
+                row["client_id"] for row in self.conn.execute(
+                    "SELECT client_id FROM rebuild_leases WHERE expires_at > ?",
+                    (now,))}
+            abandoned = 0
+            rows = self.conn.execute(
+                "SELECT id, lease_client FROM rebuild_history "
+                "WHERE result = 'running'").fetchall()
+            for row in rows:
+                lease = row["lease_client"]
+                if lease and lease in live_leases:
+                    continue
+                self.conn.execute(
+                    "UPDATE rebuild_history SET result = 'abandoned', "
+                    "finished_at = ?, reason = 'process restart' WHERE id = ?",
+                    (_now(), row["id"]))
+                abandoned += 1
+            report["running_rebuilds"] = abandoned
         return report
 
     def close(self):

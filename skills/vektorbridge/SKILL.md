@@ -99,13 +99,15 @@ blocks approval. Reports are stored separately under `reports/`.
 
 ```python
 from vektorbridge import approve_client, activate_client
-approve_client("clients/site", approver="Wallace", note="reviewed")
+approve_client("clients/site", approver="Wallace", note="reviewed",
+               token=my_approval_token)
 activate_client("clients/site")
 ```
 
 Only an approved artifact can become active. The registry records the active
 pointer and rebuild history; rollback restores the previous known-good
-client.
+client, and refuses a source that is not still APPROVED/ACTIVE or whose files
+no longer match the recorded hashes.
 
 ## 6. Runtime authorization
 
@@ -115,8 +117,10 @@ any request. Mutating calls also require:
 ```
 VEKTORBRIDGE_ENABLE_WRITES=1
 VEKTORBRIDGE_APPROVAL_TOKEN=<Aegis approval>
+VEKTORBRIDGE_APPROVAL_RECORD='<json from pipeline.approval_env()>'
 ```
 
+The token must match the digest, scope, and expiry recorded at approval time.
 Destructive calls additionally require `VEKTORBRIDGE_ENABLE_DESTRUCTIVE=1`
 and `VEKTORBRIDGE_DESTRUCTIVE_TOKEN`. Approval of capture is not approval of
 future calls.

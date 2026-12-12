@@ -44,9 +44,11 @@ activation.
 
 ## Security model
 
-- **No SSRF**: loopback, private, link-local, reserved, multicast, and
-  metadata addresses are rejected; DNS is resolved and every answer checked;
-  redirects are revalidated (DNS-rebinding resistant by re-resolution).
+- **No SSRF**: loopback, private, link-local, reserved, multicast, CGNAT
+  (`100.64.0.0/10`), TEST-NET, benchmarking, and metadata addresses are
+  rejected; DNS is resolved and every answer checked; redirects are
+  revalidated (DNS-rebinding resistant by re-resolution) and an HTTPS target
+  may not be downgraded to HTTP.
 - **Credentials at rest**: raw HARs go to a private temp file (0600),
   credential values are redacted, and the redacted artifact is stored 0600.
   Raw captures are deleted unless encrypted retention is explicitly enabled.
@@ -54,10 +56,18 @@ activation.
   literals serialised with `repr`, header names validated as tokens, methods
   and paths validated, and the generated module compiled and AST-inspected.
 - **Read-only by default**: generated mutating calls raise unless
-  `VEKTORBRIDGE_ENABLE_WRITES=1` *and* `VEKTORBRIDGE_APPROVAL_TOKEN` are set.
+  `VEKTORBRIDGE_ENABLE_WRITES=1`, `VEKTORBRIDGE_APPROVAL_TOKEN`, and
+  `VEKTORBRIDGE_APPROVAL_RECORD` (the JSON record from `approval_env()`) are
+  all set. The token is checked against the SHA-256 digest, scope, and expiry
+  recorded at approval time — a presence-only check is not an approval.
   Destructive calls additionally need
   `VEKTORBRIDGE_ENABLE_DESTRUCTIVE=1` and
   `VEKTORBRIDGE_DESTRUCTIVE_TOKEN`.
+- **Antivirus cannot be skipped**: `generate_all(..., scan=False)` raises
+  rather than recording a clean verdict from a scan that never ran.
+- **Retention**: captures, verification reports, and quarantine evidence are
+  purged by `maintenance()` after `VEKTORBRIDGE_RETENTION_SECONDS`
+  (default 7 days); the capture path calls it on every run.
 - **Fail closed**: a missing credential raises before any network call;
   401/403 raises `AuthenticationError`; retries are bounded and only for
   idempotent methods.
@@ -90,9 +100,16 @@ activate:
 from vektorbridge import verify_live, approve_client, activate_client
 
 verify_live("clients/site", runner=my_live_runner)
-approve_client("clients/site", approver="Wallace")
+approve_client("clients/site", approver="Wallace", token=my_approval_token)
 activate_client("clients/site")
 ```
+
+`verify_live` only records success when the runner actually invoked a
+generated client function and returned non-empty evidence plus an actual
+value matching a declared contract. The approval token is stored only as a
+digest; export the recorded approval to the generated client's runtime with
+`pipeline.approval_env("clients/site")` as
+`VEKTORBRIDGE_APPROVAL_RECORD`.
 
 ## Development
 
