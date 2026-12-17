@@ -51,9 +51,15 @@ jobs:
       - name: Install ClamAV and update signatures
         run: |
           sudo apt-get update
-          sudo apt-get install -y clamav
-          sudo freshclam
+          sudo apt-get install -y clamav clamav-freshclam
+          # The packaged freshclam daemon holds the database lock on
+          # GitHub runners; stop it and update in the foreground.
+          sudo systemctl stop clamav-freshclam || true
+          sudo mkdir -p /var/lib/clamav /var/log/clamav
+          sudo chown -R clamav:clamav /var/lib/clamav /var/log/clamav
+          sudo -u clamav freshclam --stdout || sudo freshclam --stdout
           clamscan --version | tee clamav-version.txt
+          grep -Eq 'ClamAV [0-9.]+/[0-9]+/' clamav-version.txt
       - name: EICAR must be detected by the real engine
         run: |
           printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > /tmp/eicar.txt
