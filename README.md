@@ -78,13 +78,13 @@ activation.
   scanned, and the manifest records scanner identity, engine and signature
   database versions, timestamp, result, and artifact SHA-256. Set
   `VEKTORBRIDGE_CLAMAV_UPDATE=1` to run `freshclam` before scanning
-  (update failure blocks); signatures older than
-  `VEKTORBRIDGE_CLAMAV_MAX_SIG_AGE_DAYS` (default 30) block. Suspicious
+  (any freshclam failure blocks, even with an existing signature database); unknown-age signatures block, as do signatures older than
+  `VEKTORBRIDGE_CLAMAV_MAX_SIG_AGE_DAYS` (default 30). Suspicious
   files are quarantined (0700 dir, 0600 non-executable `.quarantined`
   name), never silently deleted and never runnable from quarantine.
 - **Security bots CI**: `.github/workflows/security.yml` runs FANGS,
   Antivirus (real ClamAV + EICAR), SAST (Bandit), dependency (pip-audit),
-  and secret-scanning (detect-secrets) jobs on push/PR; any failure fails
+  and secret-scanning (detect-secrets, entire repository against the audited baseline) jobs on push/PR; any failure fails
   the run.
 - **Known-good retention**: each generation keeps a copy under
   `<name>.versions/`; the newest `VEKTORBRIDGE_KEEP_VERSIONS` (default 5)

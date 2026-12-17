@@ -239,3 +239,104 @@ def test_security_workflow_covers_family_bots():
         assert bot in text.lower(), f"{bot} bot job missing"
     # Gates must be able to fail the run — no continue-on-error masking.
     assert "continue-on-error: true" not in text
+
+
+# --- Final remediation (Big Chat re-review, Dec 17 2026) -------------------
+
+def test_route_handler_does_not_resolve_dns(monkeypatch):
+    """P2: route handler is shape/allowlist only; proxy owns resolution."""
+    from vektorbridge.capture import make_route_handler
+
+    resolutions = []
+    monkeypatch.setattr(
+        security, "resolve_addresses",
+        lambda host, port=None: resolutions.append(host) or ["93.184.216.34"])
+
+    class _Req:
+        url = "https://fixture.example.com/jobs"
+
+    class _Route:
+        request = _Req()
+        continued = aborted = False
+
+        def continue_(self):
+            self.continued = True
+
+        def abort(self):
+            self.aborted = True
+
+    policy = TargetPolicy(allowed_hosts={"fixture.example.com"})
+    route = _Route()
+    make_route_handler(policy)(route)
+    assert route.continued and not route.aborted
+    assert resolutions == []  # handler performed no DNS lookup
+
+    class _BadReq:
+        url = "https://evil.example.net/"
+
+    bad = _Route()
+    bad.request = _BadReq()
+    make_route_handler(policy)(bad)
+    assert bad.aborted and not bad.continued
+    assert resolutions == []
+
+
+@pytest.mark.real_av
+def test_freshclam_failure_blocks_despite_existing_fresh_db(monkeypatch):
+    """P1: nonzero freshclam fails closed even with a fresh signature DB."""
+    import subprocess as sp
+    import time as _time
+
+    fresh_date = _time.strftime("%a %b %d %H:%M:%S %Y", _time.localtime())
+    monkeypatch.setattr(security.shutil, "which", lambda name: "/usr/bin/freshclam")
+    monkeypatch.setattr(
+        security, "clamav_version_info",
+        lambda refresh=False: {"scanner_version": "1.5.5",
+                               "signature_version": "99999",
+                               "signature_date": fresh_date})
+    monkeypatch.setattr(
+        security.subprocess, "run",
+        lambda *a, **k: sp.CompletedProcess(a, 1, stdout="", stderr="update failed"))
+    ok, detail = security.update_clamav_signatures()
+    assert ok is False
+    assert "freshclam exit 1" in detail
+
+
+@pytest.mark.real_av
+def test_freshclam_failure_blocks_scan_clearance(tmp_path, monkeypatch):
+    """Update failure propagates: scan is unavailable/blocked, never clean."""
+    monkeypatch.setattr(security, "CLAMAV_AVAILABLE", True)
+    monkeypatch.setenv("VEKTORBRIDGE_CLAMAV_UPDATE", "1")
+    monkeypatch.setattr(security, "update_clamav_signatures",
+                        lambda timeout=600: (False, "freshclam exit 1"))
+    target = tmp_path / "x.py"
+    target.write_text("print(1)\n")
+    result = security.scan_file(target)
+    assert result.status == "unavailable"
+    assert result.blocked is True
+
+
+@pytest.mark.real_av
+@pytest.mark.parametrize("info", [
+    # stale signatures
+    {"scanner_version": "1.0", "signature_version": "1",
+     "signature_date": "Mon Jan 01 00:00:00 2020"},
+    # missing signature DB
+    {"scanner_version": "1.0", "signature_version": "", "signature_date": ""},
+    # unknown/unparseable signature date
+    {"scanner_version": "1.0", "signature_version": "99999",
+     "signature_date": "not-a-date"},
+    # version present, date missing (unknown age)
+    {"scanner_version": "1.0", "signature_version": "99999",
+     "signature_date": ""},
+])
+def test_stale_missing_unknown_signatures_block(tmp_path, monkeypatch, info):
+    monkeypatch.setattr(security, "CLAMAV_AVAILABLE", True)
+    monkeypatch.setattr(security, "clamav_version_info",
+                        lambda refresh=False: dict(info))
+    monkeypatch.delenv("VEKTORBRIDGE_CLAMAV_UPDATE", raising=False)
+    target = tmp_path / "x.py"
+    target.write_text("print(1)\n")
+    result = security.scan_file(target)
+    assert result.status == "unavailable"
+    assert result.blocked is True

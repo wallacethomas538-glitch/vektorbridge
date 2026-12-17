@@ -235,10 +235,16 @@ def _redact_evidence_urls(node):
 
 
 def make_route_handler(policy):
-    """Playwright route handler that blocks every forbidden request."""
+    """Playwright route handler: non-resolving shape/allowlist check only.
+
+    Big Chat P2 (Dec 17 2026): this handler must not resolve DNS. The
+    pinned proxy is the sole connection-time resolver/dialer and validates
+    the exact address it dials; resolving here too duplicated DNS without
+    adding a boundary.
+    """
     def handler(route):
         try:
-            policy.check(route.request.url)
+            policy.check_url_shape(route.request.url)
         except SecurityError:
             route.abort()
         else:
@@ -486,7 +492,7 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
         raise CaptureError(
             "capture of an authenticated session requires explicit approval")
     try:
-        policy.check(start_url)
+        policy.check_url_shape(start_url)
     except SecurityError as exc:
         raise CaptureError(f"FANGS preflight rejected the target: {exc}") from None
 
@@ -543,7 +549,7 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
                         page, plan, evidence, timeout_ms=int(timeout_s * 1000))
                     page.wait_for_timeout(500)
                     final_url = getattr(page, "url", start_url)
-                    policy.check(final_url)
+                    policy.check_url_shape(final_url)
                 finally:
                     context.close()
             finally:

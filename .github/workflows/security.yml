@@ -114,7 +114,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install detect-secrets
-      - name: Scan package source against audited baseline
+      - name: Scan entire repository against audited baseline
         run: >-
           detect-secrets scan --all-files
-          --baseline .secrets.baseline vektorbridge
+          --baseline .secrets.baseline .

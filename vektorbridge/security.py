@@ -236,6 +236,26 @@ class TargetPolicy:
             allowed_ports=self.allowed_ports,
             allow_private=self.allow_private)
 
+    def check_url_shape(self, url):
+        """Non-resolving URL/allowlist/port validation. No DNS lookup.
+
+        Browser-capture path (Big Chat P2, Dec 17 2026): the route handler
+        and capture preflight use this shape check only. The pinned proxy
+        is the sole connection-time resolver/dialer via
+        ``validated_addresses()``; a second resolution in the handler made
+        "exactly one resolution" claims inaccurate and added no boundary.
+        IP-literal and metadata hosts are still rejected here.
+        """
+        allowlist = self.allowed_hosts if self.require_allowlist else None
+        if self.require_allowlist and not self.allowed_hosts:
+            raise TargetNotAllowed(
+                "no targets are allowlisted; pass allowed_hosts or set "
+                "VEKTORBRIDGE_ALLOWED_HOSTS")
+        return validate_public_url(
+            url, allowlist=allowlist, resolve=False,
+            allowed_ports=self.allowed_ports,
+            allow_private=self.allow_private)
+
     def validated_addresses(self, url):
         """Resolve *once* and return the exact addresses a connector may use.
 
@@ -861,14 +881,13 @@ def update_clamav_signatures(timeout=600):
     clamav_version_info(refresh=True)
     if proc.returncode == 0:
         return True, "signatures updated"
-    # freshclam exits 1 when signatures are already up to date on some
-    # builds only with --quiet variations; treat any nonzero as failure
-    # unless version info proves a signature DB exists.
-    info = clamav_version_info()
-    if info["signature_version"]:
-        return True, (f"freshclam exit {proc.returncode}; signature DB "
-                      f"{info['signature_version']} present")
-    return False, (proc.stdout + proc.stderr).strip() or "freshclam error"
+    # Big Chat P1 (Dec 17 2026): any unsuccessful freshclam execution
+    # fails closed. An existing signature database -- however fresh --
+    # must never override a failed update; that turned an update failure
+    # into silent clearance.
+    detail = (proc.stdout + proc.stderr).strip()
+    return False, (f"freshclam exit {proc.returncode}"
+                   + (f": {detail}" if detail else ""))
 
 
 def _signature_age_days(info):
@@ -940,7 +959,13 @@ def _clamav_scan(path, digest):
     except ValueError:
         max_age = 30.0
     age = _signature_age_days(info)
-    if age is not None and max_age >= 0 and age > max_age:
+    if age is None:
+        return _stamp(ScanResult(
+            "clamav", "unavailable", [],
+            "ClamAV signature database date unknown; refusing clearance",
+            scanner_version=info["scanner_version"],
+            signature_version=info["signature_version"]), digest)
+    if max_age >= 0 and age > max_age:
         return _stamp(ScanResult(
             "clamav", "unavailable", [],
             f"ClamAV signatures are {age:.0f} days old "
