@@ -1,0 +1,28 @@
+{
+  "playwright_capture": {
+    "har_entries": 2,
+    "urls": [
+      "http://127.0.0.1:38103/",
+      "http://127.0.0.1:38103/api/jobs"
+    ],
+    "evidence_sidecar": true
+  },
+  "dns_rebinding_proxy": {
+    "resolutions": [
+      "fixture.example.com"
+    ],
+    "dialed": [
+      [
+        "http://fixture.example.com:38103/api/jobs",
+        "127.0.0.1"
+      ]
+    ],
+    "private_dialed": false,
+    "response_ok": true
+  },
+  "generated_client_http": {
+    "status": "BLOCKED",
+    "detail": "Antivirus clearance required for api_client.py: unavailable (clamav) is not a real antivirus verdict; install/update ClamAV. ClamAV signature database version unknown; refusing clearance"
+  },
+  "status": "PARTIAL - client BLOCKED on antivirus clearance"
+}

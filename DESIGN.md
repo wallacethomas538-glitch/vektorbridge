@@ -1,9 +1,8 @@
 # VektorBridge — Design (working name; Wallace decides the final name)
 
-**Status:** build ORDERED by Wallace Nov 19 ~02:47 EST (voice call) — write
-it up, test it on VektorCode, 20 tests (he corrected from 200), start the
-GitHub repo. Big Chat design review still owed (governance: Gemini builds,
-Mewsa verifies, Big Chat reviews, Wallace decides).
+**Status:** Phase 1 corrective round under review (Dec 10, 2026). Built on
+branch `fix/bigchat-hold-round1`; no merge, deploy, release, or sale.
+Governance: Gemini builds, Mewsa verifies, Big Chat reviews, Wallace decides.
 
 ## Where the concept comes from
 
@@ -14,77 +13,88 @@ No code from that repo goes into VektorFlow.
 
 ## The concept, in one line
 
-Any website becomes a typed API client VektorCode can call: give it a goal in
-plain words and a URL, a browser does the task while the network traffic is
-recorded, a model reads that recording, and out comes a working client.
+An approved public website becomes a typed API client VektorCode can call:
+give it a bounded goal and a URL, a browser executes the task while the
+traffic is recorded, the recording is analyzed, and a client is generated —
+then verified live and approved before use.
 
-## Why it fits VektorFlow
+## Required pipeline order
 
-It is the universal-clone vision in miniature: "able to run ANYTHING,
-integrate with any kind of business." A supplier's site, a store admin, any
-service a customer needs talking to — if a browser can use it, VektorCode can
-get a client for it. First uses: supplier sites for Rook, store admin for
-Sentinel, any integration a buyer asks for.
+```
+Target authorization -> FANGS preflight -> Capture -> Antivirus
+-> Analysis -> Generation -> Antivirus -> Verification -> Approval
+-> Activation
+```
 
-## How ours works (our own parts, our own code)
+Each stage is a gate. A failed or unavailable security check prevents
+progression; a failed verification cannot replace the active client.
 
-1. **Capture — Playwright.** Already decided Nov 18 (Big Chat report
-   delivered). Playwright records a HAR file natively. Capture runs local
-   (Termux) or in Daytona — never on Render free tier, where Chromium cannot
-   fit in 512 MB.
-2. **Analysis — free-tier-first cascade.** VektorCode's existing routing
-   (Gemini Hydrogen / Groq Qwen / local Ollama) plus the $0 cost ledger. The
-   model reads the HAR and identifies endpoints, parameters, and auth.
-3. **Generation — typed Python client, VektorCode's own style.** Typed
-   functions, retries, timeouts, plus a README and an example script. Python
-   first; other languages later.
-4. **Verification — TEST-FIRST.** The generated client must run against the
-   live site and return real data before it is trusted. A 200 alone proves
-   nothing.
-5. **Skill — a VektorCode skill** (same pattern as Hypit and VektorGraph),
-   so VektorCode knows how to drive it.
+## Phase 1 — what exists now
 
-## Deliberate differences from the studied tool (ours, better for us)
+1. **Capture (Playwright).**
+   - Goal is converted to an explicit, bounded plan: `goto`, `fill`, `press`,
+     `paginate`, `scroll`, `wait`. A goal without an actionable keyword
+     records initial navigation only, and the limitation is documented.
+   - FANGS allowlist required; every request/redirect/subresource validated
+     and blocked if it leaves an approved public destination.
+   - Authenticated capture requires explicit approval.
+   - Raw HAR is written 0600 to a private temp file, redacted, checked for
+     leaked secret values, then stored 0600; raw is deleted unless encrypted
+     retention is explicitly enabled.
+2. **Analysis.** HAR -> `ApiSpec`: per-origin endpoints (multi-origin is
+   preserved, not collapsed), static assets filtered, every auth requirement
+   kept (bearer/basic/API key header or query/CSRF/cookie, with CSRF-cookie
+   relationship), and conservative path templating (year/version segments do
+   not become `{id}`; `confirm_ids` allows human confirmation).
+3. **Generation.** Typed stdlib-only client, README, example.
+   - Hostile-input safe: strict identifiers, `repr` literals, token-validated
+     header names, validated methods/paths, AST inspection, compilation.
+   - Read-only by default; mutations need explicit activation plus an
+     approval token; destructive calls need a separate token.
+   - Missing credentials fail before any network call; 401/403 is an
+     `AuthenticationError`; retries are bounded and idempotent-only.
+   - Transactional staging and atomic replacement; previous known-good kept.
+4. **Lifecycle.** `GENERATED -> STATIC_CHECKED -> LIVE_VERIFIED -> APPROVED
+   -> ACTIVE`; a failed stage prevents progression.
+5. **Registry.** SQLite (stdlib) with versioned records, append-only rebuild
+   history, active/candidate pointers, leases, and crash recovery.
+6. **Scraping and self-healing.** Permission model (authorization, terms,
+   robots, rate limits, cache), stdlib-first extraction with provenance, and
+   rebuild controls (lease, retry/backoff, breaker, cooldown, health
+   contracts).
 
-1. **Secrets via env vars, never hardcoded.** The studied tool hardcodes the
-   cookies and tokens it captures into the client. Ours does not — secrets
-   live in env vars, and the client re-authenticates when they expire.
-2. **Approval-gated capture.** Capturing a site Wallace is logged into needs
-   his tap (Aegis gate). HAR files never go into chat and never get committed
-   — they hold live credentials.
-3. **Free-tier-first + $0 ledger.** The studied tool reports cost after the
-   run; ours routes free first and proves $0.
-4. **Python-first, VektorCode-native.** The studied tool supports ten
-   languages; we do one well first, in our own codebase style.
+## Deliberate differences from the studied tool
+
+1. **Secrets via env vars, never hardcoded.** Captured credentials are
+   redacted; generated code never embeds them.
+2. **Approval-gated capture and mutation.** Aegis approval is required for
+   authenticated capture and for generated writes; capture approval is not
+   approval of every future call.
+3. **Free-tier-first + $0 ledger.** Local Termux capture is the default;
+   no paid services are introduced.
+4. **Python-first, VektorCode-native.** One language done well in our style.
 
 ## Phases
 
-- **Phase 0:** Big Chat reviews this design. (This document is the review
-  packet's core.)
-- **Phase 1:** Capture — Playwright HAR recording as a VektorCode skill
-  command.
-- **Phase 2:** Analysis + generation — model reads the HAR, writes the typed
-  client.
-- **Phase 3:** Verification harness — run the client live, check real data.
-- **Phase 4:** Skill wiring + first real target site.
+- **Phase 1:** capture, analysis, generation, verification states.
+- **Phase 2:** scraping fallback, registry-backed self-healing, operational
+  hardening — design in `PHASE2-DESIGN.md`; no build without authorization.
+- **Phase 3:** verification harness and first approved target.
+- **Phase 4:** skill wiring and production use.
 
 ## Open decisions (Wallace)
 
 - Final name — **VektorBridge** is the working name.
-- First target site to prove it on — **nosignups.net proposed by Wallace
-  Nov 19**: a directory of no-signup open-source tools that loads its tool
-  list from a hidden prod endpoint (public data, no login — the easiest
-  possible first live test). Note: the prod endpoint failed to load on a
-  Nov 19 check and the site fell back to an embedded dataset, so the
-  endpoint may be flaky — the client can only be as good as the endpoint.
-- Where capture runs — Termux local or Daytona.
-- Python-only first, or add a second language early.
+- First target site to prove it on — nosignups.net was proposed; its hidden
+  endpoint was flaky on a Nov 19 check.
+- Permanent registry backend — SQLite is the recommended decision.
+- Daytona — only if demonstrably $0 with no billing exposure.
 
 ## Limits, stated up front
 
-- Needs a model: free tiers cap the work (Hydrogen 20 requests/day).
-- Logged-in sites need his session; captchas and 2FA need him to capture
-  manually.
-- HARs hold secrets — handled as credentials, never shared.
-- Only sites he is allowed to access; respect their terms and rate limits.
-- A generated client is untrusted until it is verified live.
+- Needs a browser for capture; Playwright may be unavailable on a device.
+- Logged-in sites need the user's session and approval; CAPTCHA/2FA require
+  manual capture. VektorBridge does not bypass access restrictions.
+- HARs hold secrets until redacted; they are never committed or shared.
+- Only approved public sites; respect terms and rate limits.
+- A generated client is untrusted until verified live and approved.
