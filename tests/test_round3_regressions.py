@@ -130,6 +130,7 @@ def test_vb12_failed_version_cannot_be_activated(tmp_path):
 
 # --- VB-13: fallback scanner must not claim clean --------------------------
 
+@pytest.mark.real_av
 def test_vb13_fallback_never_reports_clean(tmp_path, monkeypatch):
     monkeypatch.setattr(security, "CLAMAV_AVAILABLE", False)
     target = tmp_path / "api_client.py"
@@ -140,9 +141,11 @@ def test_vb13_fallback_never_reports_clean(tmp_path, monkeypatch):
     assert result.status == "limited"
     assert result.status != "clean"
     assert result.ok is False        # not an antivirus verdict
-    assert result.blocked is False   # but it is not a positive finding either
+    # Big Chat P1: limited BLOCKS progression — heuristic is not clearance.
+    assert result.blocked is True
 
 
+@pytest.mark.real_av
 def test_vb13_binary_content_is_unverifiable_not_clean(tmp_path, monkeypatch):
     monkeypatch.setattr(security, "CLAMAV_AVAILABLE", False)
     target = tmp_path / "blob.bin"
@@ -153,14 +156,14 @@ def test_vb13_binary_content_is_unverifiable_not_clean(tmp_path, monkeypatch):
     assert result.blocked is True
 
 
+@pytest.mark.real_av
 def test_vb13_manifest_does_not_claim_an_antivirus_scan(tmp_path, monkeypatch):
+    # Big Chat P1: without a real engine, generation cannot advance at
+    # all — no STATIC_CHECKED, no manifest claiming any scan verdict.
     monkeypatch.setattr(security, "CLAMAV_AVAILABLE", False)
-    out = _generated(tmp_path)
-    manifest = json.loads((out / "vbr_manifest.json").read_text())
-    assert "av-scanned" not in manifest["static_check"]
-    assert "av-limited" in manifest["static_check"]
-    for entry in manifest["scanner"]:
-        assert entry["status"] != "clean"
+    with pytest.raises(GenerationError, match="Antivirus clearance required"):
+        _generated(tmp_path)
+    assert not (tmp_path / "client").exists()
 
 
 # --- VB-14: evidence sidecar must not carry credential URLs ----------------

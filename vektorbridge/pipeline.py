@@ -73,12 +73,22 @@ def preflight(url, policy=None):
 
 
 def _scan_required(path, quarantine_dir):
+    """Real antivirus clearance or stop (Big Chat P1).
+
+    ``limited``/``unavailable`` block progression exactly like a positive
+    finding; only infected/suspicious artifacts are quarantined.
+    """
     result = security.scan_file(path)
     if result.blocked:
-        moved = security.quarantine(path, quarantine_dir)
+        if result.status in ("infected", "suspicious"):
+            moved = security.quarantine(path, quarantine_dir)
+            raise PipelineError(
+                f"Antivirus blocked {Path(path).name}: {result.status} "
+                f"({result.scanner}); quarantined at {moved}")
         raise PipelineError(
-            f"Antivirus blocked {Path(path).name}: {result.status} "
-            f"({result.scanner}); quarantined at {moved}")
+            f"Antivirus clearance required for {Path(path).name}: "
+            f"{result.status} ({result.scanner}) is not a real antivirus "
+            f"verdict; install/update ClamAV. {result.detail}")
     return result
 
 

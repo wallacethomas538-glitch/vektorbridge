@@ -1,0 +1,10 @@
+{
+  "clamav_available": true,
+  "version_info": {
+    "scanner_version": "1.5.5",
+    "signature_version": "",
+    "signature_date": ""
+  },
+  "status": "BLOCKED",
+  "detail": "Antivirus clearance required for api_client.py: unavailable (clamav) is not a real antivirus verdict; install/update ClamAV. ClamAV signature database version unknown; refusing clearance"
+}

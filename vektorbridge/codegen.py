@@ -925,19 +925,27 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
             security.secure_write_text(staging / name, text, mode=0o644)
         scanner_evidence = []
         if scan:
+            # Scan every generated artifact itself (not just the spec).
+            # Only a real-engine "clean" advances (Big Chat P1): limited /
+            # unavailable block here and the artifact never reaches
+            # STATIC_CHECKED. Positive findings are quarantined.
             for name in content:
                 result = security.scan_file(staging / name)
-                scanner_evidence.append({
-                    "file": name, "scanner": result.scanner,
-                    "status": result.status,
-                    "findings": result.findings,
-                })
+                evidence = result.evidence()
+                evidence["file"] = name
+                scanner_evidence.append(evidence)
                 if result.blocked:
-                    target = security.quarantine(
-                        staging / name, parent / "quarantine")
+                    if result.status in ("infected", "suspicious"):
+                        target = security.quarantine(
+                            staging / name, parent / "quarantine")
+                        raise GenerationError(
+                            f"Antivirus blocked {name}: {result.status} "
+                            f"({result.scanner}); moved to {target}")
                     raise GenerationError(
-                        f"Antivirus blocked {name}: {result.status} "
-                        f"({result.scanner}); moved to {target}")
+                        f"Antivirus clearance required for {name}: "
+                        f"{result.status} ({result.scanner}) is not a real "
+                        f"antivirus verdict; install/update ClamAV. "
+                        f"{result.detail}")
         manifest = {
             "state": ArtifactState.GENERATED.value,
             "version": utc_now(),
@@ -950,14 +958,10 @@ def generate_all(spec, out_dir, read_only=True, scan=True):
         write_manifest(staging, manifest)
         scanners = sorted({item["scanner"] for item in scanner_evidence})
         statuses = sorted({item["status"] for item in scanner_evidence})
-        # VB-13: only a real antivirus engine may produce a "scanned" claim.
-        # Heuristic screening is recorded as limited so the manifest never
-        # says a file was checked by an engine that is not installed.
-        if statuses == ["clean"]:
-            verdict = "av-scanned(" + ",".join(scanners) + ")"
-        else:
-            verdict = ("av-limited(" + ",".join(scanners) + ";"
-                       + ",".join(statuses) + ")")
+        # Reaching here means every artifact got a real-engine "clean"
+        # (anything else raised above), so the scanned claim is earned.
+        assert statuses == ["clean"], statuses
+        verdict = "av-scanned(" + ",".join(scanners) + ")"
         set_state(staging, ArtifactState.STATIC_CHECKED,
                   static_checked_at=utc_now(),
                   static_check="compiled+ast-inspected+" + verdict)

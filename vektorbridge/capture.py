@@ -18,6 +18,12 @@ Security:
 * FANGS target authorization (explicit allowlist) runs before the browser.
 * Every browser request — including redirects and subresources — is validated
   and aborted if it leaves the approved public destinations (B-03).
+* DNS rebinding (Big Chat P1): Chromium never resolves target hostnames.
+  All browser traffic goes through a local pinned proxy that resolves each
+  host exactly once, validates every returned address, and dials a validated
+  address itself. There is no check-then-connect gap for a flipped DNS
+  answer to exploit, and QUIC/WebRTC UDP paths that could bypass the proxy
+  are disabled at launch.
 * The HAR is written to a private temp file (0600), redacted, verified free of
   the captured secret values, then stored with restrictive permissions (B-05).
 * Capturing an authenticated session requires explicit approval.
@@ -29,8 +35,10 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,7 +47,8 @@ from .security import SecurityError, TargetPolicy
 
 __all__ = ["CaptureError", "CaptureStep", "validate_goal", "validate_url",
            "plan_goal", "execute_goal", "make_route_handler",
-           "finalize_capture", "build_capture_command", "capture", "main"]
+           "PinnedProxy", "finalize_capture", "build_capture_command",
+           "capture", "main"]
 
 
 class CaptureError(Exception):
@@ -53,12 +62,17 @@ def validate_goal(goal):
     return goal.strip()
 
 
-def validate_url(url):
-    """A start URL must be a public http(s) URL with a host."""
+def validate_url(url, allow_private=False):
+    """A start URL must be a public http(s) URL with a host.
+
+    ``allow_private`` is the explicit local-fixture escape hatch carried by
+    TargetPolicy; production capture never sets it.
+    """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("start URL must be a non-empty string")
     try:
-        return security.validate_public_url(url.strip(), resolve=False)
+        return security.validate_public_url(
+            url.strip(), resolve=False, allow_private=allow_private)
     except SecurityError as exc:
         raise ValueError(f"unsafe start URL: {exc}") from None
 
@@ -91,10 +105,10 @@ _NEXT_SELECTORS = [
 ]
 
 
-def plan_goal(goal, start_url):
+def plan_goal(goal, start_url, allow_private=False):
     """Turn a natural-language goal into a bounded, explicit execution plan."""
     goal = validate_goal(goal)
-    start_url = validate_url(start_url)
+    start_url = validate_url(start_url, allow_private=allow_private)
     lowered = goal.lower()
     steps = [CaptureStep("goto", url=start_url)]
 
@@ -232,6 +246,180 @@ def make_route_handler(policy):
     return handler
 
 
+# --- Pinned proxy: connection-level DNS-rebinding enforcement -------------
+#
+# The route handler alone cannot close the rebinding gap: it validates a
+# hostname, then route.continue_() lets Chromium resolve that name again,
+# and an attacker-controlled DNS answer can flip between the two lookups.
+# So Chromium is pointed at this proxy for *all* traffic. The proxy is the
+# only resolver and the only dialer: one resolution, every address
+# validated, connection made to a validated address. For HTTPS the browser
+# issues CONNECT host:port and TLS runs end-to-end through the tunnel, so
+# SNI/certificate validation still see the real hostname.
+
+_PROXY_MAX_HEAD = 65536
+
+
+def _relay(left, right):
+    try:
+        while True:
+            data = left.recv(65536)
+            if not data:
+                break
+            right.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for sock in (left, right):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class PinnedProxy:
+    """Local HTTP/CONNECT proxy that dials only validated addresses."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self._server = None
+        self._thread = None
+        self.port = None
+        # Evidence for tests/reports: (host, dialed_address) actually used.
+        self.connections = []
+        self.blocked = []
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self):
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(64)
+        self._server.settimeout(0.5)
+        self.port = self._server.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    def _serve(self):
+        while self._server is not None:
+            try:
+                client, _addr = self._server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,),
+                             daemon=True).start()
+
+    def _read_head(self, client):
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < _PROXY_MAX_HEAD:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        return head, rest
+
+    def _dial_validated(self, url, port):
+        """Resolve once via policy; dial a validated address. No re-lookup."""
+        addresses = self.policy.validated_addresses(url)
+        last_error = None
+        for address in addresses:
+            family = (socket.AF_INET6 if ":" in address
+                      else socket.AF_INET)
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(15)
+            try:
+                sock.connect((address, port))
+            except OSError as exc:
+                last_error = exc
+                sock.close()
+                continue
+            self.connections.append((url, address))
+            return sock
+        raise CaptureError(f"cannot connect to validated address: "
+                           f"{last_error}")
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            head, rest = self._read_head(client)
+            if not head:
+                return
+            lines = head.decode("iso-8859-1").split("\r\n")
+            method, target, _version = (lines[0].split(" ", 2) + ["", ""])[:3]
+            if method.upper() == "CONNECT":
+                hostport = target
+                host = hostport.rsplit(":", 1)[0].strip("[]")
+                port = int(hostport.rsplit(":", 1)[1])
+                url = f"https://{host}:{port}/"
+                upstream = self._dial_validated(url, port)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if rest:
+                    upstream.sendall(rest)
+            elif target.lower().startswith(("http://", "https://")):
+                from urllib.parse import urlparse
+                parsed = urlparse(target)
+                port = parsed.port or (443 if parsed.scheme == "https"
+                                       else 80)
+                upstream = self._dial_validated(target, port)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                lines[0] = f"{method} {path} HTTP/1.1"
+                forwarded = "\r\n".join(
+                    line for line in lines
+                    if not line.lower().startswith("proxy-connection:"))
+                upstream.sendall(forwarded.encode("iso-8859-1")
+                                 + b"\r\n\r\n" + rest)
+            else:
+                self.blocked.append(target)
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            pump = threading.Thread(target=_relay, args=(client, upstream),
+                                    daemon=True)
+            pump.start()
+            _relay(upstream, client)
+            pump.join(timeout=2)
+        except (SecurityError, CaptureError, ValueError, OSError) as exc:
+            self.blocked.append(str(exc))
+            try:
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            except OSError:
+                pass
+        finally:
+            for sock in (client, upstream):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+
 def finalize_capture(raw_har_path, har_path, retain_raw=False):
     """Redact a raw HAR, prove no captured secret remains, store it privately."""
     raw = Path(raw_har_path)
@@ -292,17 +480,18 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
     browser, or a suspected secret leak — never a bare traceback.
     """
     goal = validate_goal(goal)
-    start_url = validate_url(start_url)
+    policy = policy or TargetPolicy.from_env(allowed_hosts)
+    start_url = validate_url(start_url, allow_private=policy.allow_private)
     if authenticated and not approved:
         raise CaptureError(
             "capture of an authenticated session requires explicit approval")
-    policy = policy or TargetPolicy.from_env(allowed_hosts)
     try:
         policy.check(start_url)
     except SecurityError as exc:
         raise CaptureError(f"FANGS preflight rejected the target: {exc}") from None
 
-    plan = steps if steps is not None else plan_goal(goal, start_url)
+    plan = steps if steps is not None else plan_goal(
+        goal, start_url, allow_private=policy.allow_private)
 
     try:
         from playwright.sync_api import sync_playwright
@@ -327,15 +516,24 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
                 raise CaptureError(
                     f"Playwright has no browser named {browser!r}. "
                     "Use 'chromium', 'firefox', or 'webkit'.")
+            proxy = PinnedProxy(policy).start()
             try:
-                browser_obj = launcher.launch(headless=headless)
+                browser_obj = launcher.launch(
+                    headless=headless,
+                    args=["--disable-quic",
+                          "--dns-prefetch-disable",
+                          "--force-webrtc-ip-handling-policy="
+                          "disable_non_proxied_udp"])
             except Exception as exc:
+                proxy.stop()
                 raise CaptureError(
                     f"Could not launch the {browser} browser: {exc}. Capture "
                     "needs a working browser; on a headless machine run with "
                     "headless=True.") from None
             try:
-                context = browser_obj.new_context(record_har_path=str(raw))
+                context = browser_obj.new_context(
+                    record_har_path=str(raw),
+                    proxy={"server": proxy.url})
                 context.route("**/*", make_route_handler(policy))
                 page = context.new_page()
                 page.on("request", lambda request: evidence.append(
@@ -350,6 +548,7 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
                     context.close()
             finally:
                 browser_obj.close()
+                proxy.stop()
     except CaptureError:
         raw.unlink(missing_ok=True)
         raise
@@ -372,6 +571,9 @@ def capture(goal, start_url, har_path, headless=True, browser="chromium",
         "final_url": final_url,
         "steps": executed,
         "network_events": evidence,
+        "dns_enforcement": "pinned-proxy: browser traffic dialed only "
+                           "to addresses validated from a single "
+                           "resolution per host",
     })
     security.secure_write_text(capture_evidence, json.dumps(
         evidence_doc, indent=2), mode=0o600)

@@ -40,6 +40,7 @@ __all__ = [
     "secure_mkdir", "secure_write_text", "secure_permissions",
     "hash_file", "purge_expired", "encrypt_file_if_available",
     "ScanResult", "scan_file", "quarantine", "CLAMAV_AVAILABLE",
+    "clamav_version_info", "update_clamav_signatures",
 ]
 
 REDACTED = "***REDACTED***"
@@ -234,6 +235,49 @@ class TargetPolicy:
             url, allowlist=allowlist, resolve=True,
             allowed_ports=self.allowed_ports,
             allow_private=self.allow_private)
+
+    def validated_addresses(self, url):
+        """Resolve *once* and return the exact addresses a connector may use.
+
+        This is the anti-rebinding primitive (Big Chat P1, Dec 17 2026):
+        validation and connection must share one resolution. A caller that
+        checks a hostname and then lets another component (Chromium, a second
+        ``getaddrinfo``) resolve it again has a check-then-connect gap an
+        attacker-controlled DNS answer can flip inside. Connectors must dial
+        one of the returned addresses and never re-resolve the name.
+
+        Every returned address is validated: if DNS returns a mix of public
+        and forbidden addresses the whole answer is rejected, so a connector
+        can never be steered onto the forbidden one by ordering.
+        """
+        allowlist = self.allowed_hosts if self.require_allowlist else None
+        if self.require_allowlist and not self.allowed_hosts:
+            raise TargetNotAllowed(
+                "no targets are allowlisted; pass allowed_hosts or set "
+                "VEKTORBRIDGE_ALLOWED_HOSTS")
+        # Shape/allowlist/port validation without resolving.
+        validate_public_url(
+            url, allowlist=allowlist, resolve=False,
+            allowed_ports=self.allowed_ports,
+            allow_private=self.allow_private)
+        parsed = urlparse(url.strip())
+        host = _normalise_host(parsed.hostname)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            literal = ipaddress.ip_address(host)
+        except ValueError:
+            literal = None
+        if literal is not None:
+            addresses = [str(literal)]
+        else:
+            addresses = resolve_addresses(host, port)
+        if not self.allow_private:
+            for address in addresses:
+                if ip_is_forbidden(address):
+                    raise ForbiddenAddress(
+                        f"host {host!r} resolves to forbidden address "
+                        f"{address}")
+        return addresses
 
 
 # --- Credential redaction -------------------------------------------------
@@ -717,6 +761,12 @@ class ScanResult:
     status: str  # clean | limited | infected | suspicious | unavailable
     findings: list[str] = field(default_factory=list)
     detail: str = ""
+    # Auditable evidence (Big Chat P1, Dec 17 2026): who scanned, with what
+    # engine/signature database, when, and exactly which bytes (sha256).
+    scanner_version: str = ""
+    signature_version: str = ""
+    scanned_at: str = ""
+    artifact_sha256: str = ""
 
     @property
     def ok(self):
@@ -725,32 +775,135 @@ class ScanResult:
 
     @property
     def blocked(self):
-        return self.status in ("infected", "suspicious", "unavailable")
+        """Anything but a real-engine ``clean`` blocks progression.
+
+        Big Chat P1: ``limited`` (heuristic-only) previously did not block,
+        so generation could reach STATIC_CHECKED without a real antivirus
+        verdict. A heuristic result must never be represented as clearance,
+        and an unavailable scanner must block — fail closed.
+        """
+        return self.status != "clean"
+
+    def evidence(self):
+        """JSON-safe scan evidence for manifests and reports."""
+        return {
+            "scanner": self.scanner,
+            "scanner_version": self.scanner_version,
+            "signature_version": self.signature_version,
+            "status": self.status,
+            "findings": list(self.findings),
+            "scanned_at": self.scanned_at,
+            "artifact_sha256": self.artifact_sha256,
+        }
 
 
-def _fallback_scan(path):
+def _utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _stamp(result, digest):
+    result.scanned_at = result.scanned_at or _utc_now()
+    result.artifact_sha256 = result.artifact_sha256 or digest
+    return result
+
+
+_CLAMAV_VERSION_RE = re.compile(
+    r"ClamAV\s+(?P<engine>[0-9][^/\s]*)/(?P<sigs>[0-9]+)/"
+    r"(?P<date>[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+[\d:]+\s+\d{4})")
+_clamav_version_cache = None
+
+
+def clamav_version_info(refresh=False):
+    """Engine + signature-DB identity from ``clamscan --version``.
+
+    Returns ``{"scanner_version", "signature_version", "signature_date"}``
+    with empty strings when ClamAV is absent or its output is unparseable —
+    callers must treat an unknown signature database as no clearance.
+    """
+    global _clamav_version_cache
+    if _clamav_version_cache is not None and not refresh:
+        return dict(_clamav_version_cache)
+    info = {"scanner_version": "", "signature_version": "",
+            "signature_date": ""}
+    if shutil.which("clamscan") is not None:
+        try:
+            proc = subprocess.run(["clamscan", "--version"],
+                                  capture_output=True, text=True, timeout=30)
+            output = proc.stdout + proc.stderr
+            engine = re.search(r"ClamAV\s+([0-9][^/\s]*)", output)
+            if engine:
+                info["scanner_version"] = engine.group(1)
+            match = _CLAMAV_VERSION_RE.search(output)
+            if match:
+                info = {"scanner_version": match.group("engine"),
+                        "signature_version": match.group("sigs"),
+                        "signature_date": match.group("date")}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    _clamav_version_cache = info
+    return dict(info)
+
+
+def update_clamav_signatures(timeout=600):
+    """Run ``freshclam``; returns (ok, detail). Failure is never silent-ok.
+
+    Signature freshness is part of the antivirus requirement: a scanner
+    with no/stale signatures is not clearance. Callers that require
+    clearance must block when this returns ``ok=False``.
+    """
+    if shutil.which("freshclam") is None:
+        return False, "freshclam is not installed"
+    try:
+        proc = subprocess.run(["freshclam", "--quiet"],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"freshclam failed to run: {exc}"
+    clamav_version_info(refresh=True)
+    if proc.returncode == 0:
+        return True, "signatures updated"
+    # freshclam exits 1 when signatures are already up to date on some
+    # builds only with --quiet variations; treat any nonzero as failure
+    # unless version info proves a signature DB exists.
+    info = clamav_version_info()
+    if info["signature_version"]:
+        return True, (f"freshclam exit {proc.returncode}; signature DB "
+                      f"{info['signature_version']} present")
+    return False, (proc.stdout + proc.stderr).strip() or "freshclam error"
+
+
+def _signature_age_days(info):
+    raw = info.get("signature_date", "")
+    if not raw:
+        return None
+    try:
+        parsed = time.strptime(raw, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return max(0.0, (time.time() - time.mktime(parsed)) / 86400.0)
+
+
+def _fallback_scan(path, digest):
     """Heuristic screen used when no antivirus engine is installed.
 
-    A hash blocklist plus behaviour patterns can *find* known-bad content, but
-    it cannot certify that arbitrary code is safe. So the only verdict it may
-    return when it finds nothing is ``limited`` — never ``clean`` (VB-13) —
-    and content it cannot decode is ``unavailable`` rather than assumed safe.
+    It can *find* known-bad content but cannot certify safety, so a
+    no-findings result is ``limited`` — which now BLOCKS progression
+    (Big Chat P1). It is evidence of screening, never clearance.
     """
     try:
         data = Path(path).read_bytes()
     except OSError as exc:
-        return ScanResult("fallback", "unavailable", [], str(exc))
+        return _stamp(ScanResult("fallback", "unavailable", [], str(exc)),
+                      digest)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return ScanResult(
+        return _stamp(ScanResult(
             "fallback-hash+behaviour", "unavailable", [],
-            "heuristic scanner cannot inspect non-text content")
+            "heuristic scanner cannot inspect non-text content"), digest)
     if "\x00" in text:
-        return ScanResult(
+        return _stamp(ScanResult(
             "fallback-hash+behaviour", "unavailable", [],
-            "heuristic scanner cannot inspect binary content")
-    digest = hashlib.sha256(data).hexdigest()
+            "heuristic scanner cannot inspect binary content"), digest)
     findings = []
     if digest == _EICAR_SHA256:
         findings.append("EICAR test signature (sha256)")
@@ -759,52 +912,102 @@ def _fallback_scan(path):
             findings.append(label)
     if findings:
         status = "infected" if any("EICAR" in f for f in findings) else "suspicious"
-        return ScanResult("fallback-hash+behaviour", status, findings)
-    return ScanResult(
+        return _stamp(ScanResult("fallback-hash+behaviour", status, findings),
+                      digest)
+    return _stamp(ScanResult(
         "fallback-hash+behaviour", "limited", [],
-        "heuristics found nothing; this is not an antivirus verdict")
+        "heuristics found nothing; this is not an antivirus verdict and "
+        "does not clear the artifact"), digest)
+
+
+def _clamav_scan(path, digest):
+    """Real-engine scan. Unknown/stale signatures block (fail closed)."""
+    if os.environ.get("VEKTORBRIDGE_CLAMAV_UPDATE") == "1":
+        ok, detail = update_clamav_signatures()
+        if not ok:
+            return _stamp(ScanResult(
+                "clamav", "unavailable", [],
+                f"signature update failed: {detail}"), digest)
+    info = clamav_version_info()
+    if not info["signature_version"]:
+        return _stamp(ScanResult(
+            "clamav", "unavailable", [],
+            "ClamAV signature database version unknown; refusing clearance",
+            scanner_version=info["scanner_version"]), digest)
+    max_age_raw = os.environ.get("VEKTORBRIDGE_CLAMAV_MAX_SIG_AGE_DAYS", "30")
+    try:
+        max_age = float(max_age_raw)
+    except ValueError:
+        max_age = 30.0
+    age = _signature_age_days(info)
+    if age is not None and max_age >= 0 and age > max_age:
+        return _stamp(ScanResult(
+            "clamav", "unavailable", [],
+            f"ClamAV signatures are {age:.0f} days old "
+            f"(limit {max_age:.0f}); run freshclam",
+            scanner_version=info["scanner_version"],
+            signature_version=info["signature_version"]), digest)
+    try:
+        proc = subprocess.run(
+            ["clamscan", "--no-summary", "--stdout", str(path)],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _stamp(ScanResult(
+            "clamav", "unavailable", [], str(exc),
+            scanner_version=info["scanner_version"],
+            signature_version=info["signature_version"]), digest)
+    output = (proc.stdout + proc.stderr).strip()
+    common = {"scanner_version": info["scanner_version"],
+              "signature_version": info["signature_version"]}
+    if proc.returncode == 0:
+        return _stamp(ScanResult("clamav", "clean", [], output, **common),
+                      digest)
+    if proc.returncode == 1:
+        return _stamp(ScanResult(
+            "clamav", "infected", [output or "signature match"], **common),
+            digest)
+    return _stamp(ScanResult(
+        "clamav", "unavailable", [], output or "clamscan error", **common),
+        digest)
 
 
 def scan_file(path):
-    """Scan an artifact with ClamAV when installed, else the fallback.
+    """Scan an artifact; only a real engine may return ``clean``.
 
-    The scanner that actually ran is always recorded. A failure to scan is
-    ``unavailable`` and blocks activation; it is never treated as clean.
+    Every result records scanner identity, engine/signature versions,
+    timestamp, and the artifact sha256. Anything but ``clean`` blocks.
     """
     path = Path(path)
     if not path.exists():
-        return ScanResult("none", "unavailable", [], "file does not exist")
+        return _stamp(ScanResult("none", "unavailable", [],
+                                 "file does not exist"), "")
+    try:
+        digest = hash_file(path)
+    except OSError as exc:
+        return _stamp(ScanResult("none", "unavailable", [], str(exc)), "")
     if CLAMAV_AVAILABLE:
-        try:
-            proc = subprocess.run(
-                ["clamscan", "--no-summary", "--stdout", str(path)],
-                capture_output=True, text=True, timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return ScanResult("clamav", "unavailable", [], str(exc))
-        output = (proc.stdout + proc.stderr).strip()
-        if proc.returncode == 0:
-            return ScanResult("clamav", "clean", [], output)
-        if proc.returncode == 1:
-            return ScanResult("clamav", "infected", [output or "signature match"])
-        return ScanResult("clamav", "unavailable", [], output or "clamscan error")
-    return _fallback_scan(path)
+        return _clamav_scan(path, digest)
+    return _fallback_scan(path, digest)
 
 
 def quarantine(path, quarantine_dir):
-    """Move a suspicious artifact into an isolated directory (never delete)."""
+    """Move a suspicious artifact into isolation (never delete, never run).
+
+    Quarantine must not become an execution location: the directory is
+    0700, the file is 0600 (no execute bit for anyone), and the name gains
+    a ``.quarantined`` suffix so it cannot be imported or executed by its
+    original module/script name.
+    """
     path = Path(path)
     target_dir = secure_mkdir(quarantine_dir)
     stamp = int(time.time())
-    target = target_dir / f"{stamp}-{path.name}"
+    target = target_dir / f"{stamp}-{path.name}.quarantined"
     counter = 2
     while target.exists():
-        target = target_dir / f"{stamp}-{counter}-{path.name}"
+        target = target_dir / f"{stamp}-{counter}-{path.name}.quarantined"
         counter += 1
     shutil.move(str(path), str(target))
-    try:
-        os.chmod(target, 0o600)
-    except OSError:
-        pass
+    os.chmod(target, 0o600)
     return target
 
 

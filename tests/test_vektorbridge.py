@@ -250,9 +250,13 @@ def test_capture_rejects_empty_goal():
 
 
 def test_capture_fails_cleanly_without_browser(tmp_path, monkeypatch):
+    import sys
+
     import vektorbridge.security as security
     monkeypatch.setattr(security, "resolve_addresses",
                         lambda host, port=None: ["93.184.216.34"])
+    # Deterministic regardless of a locally installed Playwright.
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
     with pytest.raises(CaptureError, match="Playwright is not installed"):
         capture("fetch jobs", "https://api.example.com/v1/jobs",
                 tmp_path / "capture.har",

@@ -365,9 +365,12 @@ class Registry:
             report["expired_leases"] = cursor.rowcount
             for table, key in (("active_pointer", "dangling_active"),
                                ("candidate_pointer", "dangling_candidate")):
-                cursor = self.conn.execute(
-                    f"DELETE FROM {table} WHERE version_id NOT IN "
-                    "(SELECT id FROM client_versions)")
+                # Table name comes only from the hardcoded tuple above,
+                # never from input; values stay parameterised elsewhere.
+                query = (f"DELETE FROM {table} "  # nosec B608
+                         "WHERE version_id NOT IN "
+                         "(SELECT id FROM client_versions)")
+                cursor = self.conn.execute(query)
                 report[key] = cursor.rowcount
             live_leases = {
                 row["client_id"] for row in self.conn.execute(

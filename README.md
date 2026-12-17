@@ -47,8 +47,12 @@ activation.
 - **No SSRF**: loopback, private, link-local, reserved, multicast, CGNAT
   (`100.64.0.0/10`), TEST-NET, benchmarking, and metadata addresses are
   rejected; DNS is resolved and every answer checked; redirects are
-  revalidated (DNS-rebinding resistant by re-resolution) and an HTTPS target
-  may not be downgraded to HTTP.
+  revalidated and an HTTPS target may not be downgraded to HTTP. Browser
+  capture traffic goes through a local pinned proxy that resolves each host
+  exactly once, validates every returned address, and dials a validated
+  address itself — Chromium never re-resolves a target hostname, so there
+  is no check-then-connect DNS-rebinding gap (QUIC/WebRTC UDP bypass paths
+  are disabled at launch).
 - **Credentials at rest**: raw HARs go to a private temp file (0600),
   credential values are redacted, and the redacted artifact is stored 0600.
   Raw captures are deleted unless encrypted retention is explicitly enabled.
@@ -65,13 +69,23 @@ activation.
   `VEKTORBRIDGE_DESTRUCTIVE_TOKEN`.
 - **Antivirus cannot be skipped**: `generate_all(..., scan=False)` raises
   rather than recording a clean verdict from a scan that never ran.
-- **Antivirus**: uses real `clamscan` when installed, otherwise a documented
-  hash-blocklist/behaviour fallback. The fallback never reports `clean` —
-  finding nothing is reported as `limited` ("heuristics found nothing, this
-  is not an antivirus verdict") and the manifest records
-  `static_check=...av-limited(...)`. Content the fallback cannot decode is
-  `unavailable` and blocks progression. Suspicious files are quarantined,
-  never silently deleted.
+- **Antivirus is mandatory and real**: only a real engine (`clamscan`)
+  returning `clean` clears an artifact. The hash-blocklist/behaviour
+  fallback never reports `clean`; its `limited` result — like
+  `unavailable` (no engine, unknown/stale signatures, scanner failure) —
+  BLOCKS progression: generation cannot reach `STATIC_CHECKED` and capture
+  cannot advance without real clearance. Every generated artifact file is
+  scanned, and the manifest records scanner identity, engine and signature
+  database versions, timestamp, result, and artifact SHA-256. Set
+  `VEKTORBRIDGE_CLAMAV_UPDATE=1` to run `freshclam` before scanning
+  (update failure blocks); signatures older than
+  `VEKTORBRIDGE_CLAMAV_MAX_SIG_AGE_DAYS` (default 30) block. Suspicious
+  files are quarantined (0700 dir, 0600 non-executable `.quarantined`
+  name), never silently deleted and never runnable from quarantine.
+- **Security bots CI**: `.github/workflows/security.yml` runs FANGS,
+  Antivirus (real ClamAV + EICAR), SAST (Bandit), dependency (pip-audit),
+  and secret-scanning (detect-secrets) jobs on push/PR; any failure fails
+  the run.
 - **Known-good retention**: each generation keeps a copy under
   `<name>.versions/`; the newest `VEKTORBRIDGE_KEEP_VERSIONS` (default 5)
   are retained and older ones pruned. An interrupted replace is recovered

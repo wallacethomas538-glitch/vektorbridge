@@ -170,7 +170,9 @@ def test_purge_expired(tmp_path):
 
 # --- Antivirus --------------------------------------------------------------
 
-def test_antivirus_fallback_detects_eicar(tmp_path):
+@pytest.mark.real_av
+def test_antivirus_fallback_detects_eicar(tmp_path, monkeypatch):
+    monkeypatch.setattr(security, "CLAMAV_AVAILABLE", False)
     sample = tmp_path / "eicar.txt"
     sample.write_text(EICAR)
     result = security.scan_file(sample)
@@ -178,7 +180,9 @@ def test_antivirus_fallback_detects_eicar(tmp_path):
     assert result.scanner
 
 
-def test_antivirus_behaviour_fallback_blocks_exec(tmp_path):
+@pytest.mark.real_av
+def test_antivirus_behaviour_fallback_blocks_exec(tmp_path, monkeypatch):
+    monkeypatch.setattr(security, "CLAMAV_AVAILABLE", False)
     sample = tmp_path / "suspicious.py"
     sample.write_text("exec('import os')\n")
     result = security.scan_file(sample)
@@ -186,6 +190,7 @@ def test_antivirus_behaviour_fallback_blocks_exec(tmp_path):
     assert result.blocked
 
 
+@pytest.mark.real_av
 def test_antivirus_missing_file_is_unavailable(tmp_path):
     result = security.scan_file(tmp_path / "missing.bin")
     assert result.status == "unavailable"

@@ -1,0 +1,114 @@
+name: Family Security Bots
+
+# Vektor family-wide standard (Big Chat P1, Dec 17 2026): FANGS, Antivirus,
+# SAST, dependency, and secret-scanning bots run automatically, produce
+# auditable results, and block on failure. No job may mask a failure.
+# Free tools only.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  fangs:
+    name: FANGS bot (network / SSRF / DNS-rebinding gates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Network-security regression tests
+        run: >-
+          python -m pytest -q
+          tests/test_security.py
+          tests/test_p1_remediation.py
+          -k "dns or proxy or route or private or metadata or rebinding or allowlist"
+
+  antivirus:
+    name: Antivirus bot (real ClamAV, mandatory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ClamAV and update signatures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clamav
+          sudo freshclam
+          clamscan --version | tee clamav-version.txt
+      - name: EICAR must be detected by the real engine
+        run: |
+          printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > /tmp/eicar.txt
+          if clamscan --no-summary /tmp/eicar.txt; then
+            echo "FAIL: ClamAV did not detect EICAR"
+            exit 1
+          fi
+          echo "EICAR detected as required"
+      - name: Scan source and a generated artifact
+        run: |
+          clamscan -r --no-summary vektorbridge
+          pip install -e .
+          python verification/p1-remediation/antivirus_evidence.py \
+            | tee antivirus-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: antivirus-evidence
+          path: |
+            clamav-version.txt
+            antivirus-evidence.json
+
+  sast:
+    name: SAST bot (Bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install bandit
+      - name: Bandit medium+ severity gate
+        run: bandit -r vektorbridge -ll
+
+  dependency:
+    name: Dependency bot (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: Audit declared dependencies (runtime is stdlib-only)
+        run: echo "pytest>=8" | pip-audit -r /dev/stdin
+
+  secret-scanning:
+    name: Secret-scanning bot (detect-secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install detect-secrets
+      - name: Scan package source against audited baseline
+        run: >-
+          detect-secrets scan --all-files
+          --baseline .secrets.baseline vektorbridge

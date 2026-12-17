@@ -22,3 +22,6 @@ include = ["vektorbridge*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "real_av: exercise the actual antivirus scanner path (no test double)",
+]
